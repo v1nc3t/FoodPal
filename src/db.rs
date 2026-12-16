@@ -98,7 +98,8 @@ pub fn init(c: &Connection) -> Result<()> {
              quantity REAL NOT NULL,
              unit TEXT NOT NULL,
              position INTEGER NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )?;
     // Databases from before allergens existed keep their old table (CREATE IF NOT EXISTS), so add the column.
     let has_column: i64 = c.query_row(
@@ -293,6 +294,20 @@ pub fn clone_recipe(c: &Connection, id: i64) -> Result<Option<i64>> {
     Ok(Some(new_id))
 }
 
+pub fn setting(c: &Connection, key: &str) -> Result<Option<String>> {
+    c.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()
+}
+
+pub fn set_setting(c: &Connection, key: &str, value: &str) -> Result<()> {
+    c.execute("INSERT OR REPLACE INTO setting (key, value) VALUES (?1, ?2)", [key, value])?;
+    Ok(())
+}
+
+pub fn delete_setting(c: &Connection, key: &str) -> Result<()> {
+    c.execute("DELETE FROM setting WHERE key = ?1", [key])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +416,18 @@ mod tests {
         let id = save_recipe(&c, None, &both).unwrap();
         assert_eq!(recipe_allergens(&items(&c, id).unwrap()), ["gluten", "eggs", "milk"]);
         assert!(recipe_allergens(&[]).is_empty());
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let c = mem();
+        assert_eq!(setting(&c, "k").unwrap(), None);
+        set_setting(&c, "k", "one").unwrap();
+        set_setting(&c, "k", "two").unwrap();
+        assert_eq!(setting(&c, "k").unwrap().as_deref(), Some("two"));
+        delete_setting(&c, "k").unwrap();
+        delete_setting(&c, "k").unwrap(); // deleting a missing key is fine
+        assert_eq!(setting(&c, "k").unwrap(), None);
     }
 
     #[test]

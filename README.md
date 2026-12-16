@@ -9,35 +9,75 @@ scale servings, and see calories and macros per serving. Rust, axum, SQLite, ser
 - Recipes with ingredient quantities in g, kg, ml, l, tsp, tbsp, cup or pieces, numbered steps, favorites and cloning.
 - Servings scaler: quantities and totals follow the number of servings; calories and macros are shown per serving.
 - The 14 EU allergens: tick them per ingredient (or fill them from a barcode lookup). Recipes show the union of their ingredients' allergens, and the recipe list can hide recipes containing selected allergens.
+- Settings page to enter your own USDA API key without touching files or restarting.
 - Light and dark mode, works on phones, no JavaScript framework or external assets.
 
-## Run
+## Install with Docker (recommended)
+
+1. Get the code: `git clone <repo-url> && cd <dir>`
+2. Optional: `cp .env.example .env` and put your USDA key in it (see [USDA API key](#usda-api-key); you can also do this later in the app).
+3. Start it: `docker compose up -d --build`
+4. Open <http://localhost:8080>.
+
+Day to day:
 
 ```sh
-cargo run --release        # http://localhost:8080
+git pull && docker compose up -d --build     # update
+docker compose logs -f                       # logs
+docker compose stop                          # stop (docker compose down removes the container too)
+docker compose cp foodpal:/data/foodpal.db ./backup.db   # back up the database
 ```
 
-With Docker (data is kept in the `foodpal-data` volume):
+Everything you create is stored in the Docker volume `foodpal-data`; it survives updates and `docker compose down`.
+
+Without Compose:
 
 ```sh
 docker build -t foodpal .
-docker run --init -d -p 8080:8080 -v foodpal-data:/data foodpal
+docker run --init -d --name foodpal -p 8080:8080 -v foodpal-data:/data -e FOODPAL_USDA_KEY=your-key foodpal
 ```
+
+(`-e FOODPAL_USDA_KEY=...` is optional.)
+
+## Run without Docker
+
+Install Rust with [rustup](https://rustup.rs/), then:
+
+```sh
+cp .env.example .env     # optional
+cargo run --release      # http://localhost:8080
+```
+
+The database is the file `foodpal.db` in the current directory.
+
+## USDA API key
+
+The name lookup in the ingredient form uses [USDA FoodData Central](https://fdc.nal.usda.gov/). Without a key of your own FoodPal uses the
+shared `DEMO_KEY`, which allows only about 30 lookups per hour, so it soon answers "Lookup limit reached".
+A personal key is free: <https://fdc.nal.usda.gov/api-key-signup>.
+
+Set it in any of these ways:
+
+1. **Settings page** in the app (easiest): paste the key and save; it is stored in the database and applies at once.
+2. **`.env` file** next to where you start the app (or next to `docker-compose.yml`): `FOODPAL_USDA_KEY=...`
+3. **Environment variable** `FOODPAL_USDA_KEY`.
+
+If several are set, the key saved in Settings wins, then the environment (a real environment variable beats `.env`), then `DEMO_KEY`.
+
+There is no login: anyone who can open the app can change the settings, including the key. Do not expose it to the internet as is.
 
 ## Configuration
 
-| Variable           | Default        | Meaning                                                    |
-|--------------------|----------------|------------------------------------------------------------|
-| `FOODPAL_DB`       | `foodpal.db`   | Path of the SQLite database file                           |
-| `FOODPAL_ADDR`     | `0.0.0.0:8080` | Address and port to listen on                              |
-| `FOODPAL_USDA_KEY` | `DEMO_KEY`     | API key for the USDA FoodData Central name lookup          |
+Set these as environment variables or in `.env` (see `.env.example`). All are optional.
 
-The default `DEMO_KEY` works without signing up but is heavily rate-limited (only a handful of requests per hour), so the name
-lookup soon answers "Lookup limit reached". Get a free key at <https://fdc.nal.usda.gov/api-key-signup> and set it, for example
-`FOODPAL_USDA_KEY=... cargo run --release` or `docker run -e FOODPAL_USDA_KEY=... ...`.
+| Variable           | Default        | Meaning                                                              |
+|--------------------|----------------|----------------------------------------------------------------------|
+| `FOODPAL_DB`       | `foodpal.db`   | Path of the SQLite database file (the Docker image uses `/data/foodpal.db`) |
+| `FOODPAL_ADDR`     | `0.0.0.0:8080` | Address and port to listen on                                        |
+| `FOODPAL_USDA_KEY` | `DEMO_KEY`     | USDA API key, see [above](#usda-api-key)                             |
 
-The Docker image sets `FOODPAL_DB=/data/foodpal.db`. There is no authentication; do not expose it to the internet as is.
-Databases from earlier versions are upgraded automatically on start (the allergens column is added).
+With Docker Compose, `FOODPAL_DB` and `FOODPAL_ADDR` are fixed by `docker-compose.yml`; change the published port there instead.
+Databases from earlier versions are upgraded automatically on start.
 
 ## Nutrition data
 

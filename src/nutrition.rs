@@ -90,11 +90,13 @@ pub fn client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
+const USDA_SEARCH: &str = "https://api.nal.usda.gov/fdc/v1/foods/search";
+
 /// Search USDA FoodData Central (public domain). Returns at most 5 hits.
-/// A 429 (DEMO_KEY rate limit) comes back as an error whose `status()` is 429.
+/// A rate limit (429) or a rejected key (401/403) comes back as an error with that `status()`.
 pub async fn lookup(client: &reqwest::Client, api_key: &str, q: &str) -> reqwest::Result<Vec<Hit>> {
     let v: Value = client
-        .get("https://api.nal.usda.gov/fdc/v1/foods/search")
+        .get(USDA_SEARCH)
         .query(&[("query", q), ("dataType", "Foundation,SR Legacy"), ("pageSize", "10"), ("api_key", api_key)])
         .send()
         .await?
@@ -102,6 +104,17 @@ pub async fn lookup(client: &reqwest::Client, api_key: &str, q: &str) -> reqwest
         .json()
         .await?;
     Ok(parse_usda(&v))
+}
+
+/// One minimal USDA search to test an API key. Errors like `lookup`'s: a rejected key has `status()` 401/403.
+pub async fn test_key(client: &reqwest::Client, api_key: &str) -> reqwest::Result<()> {
+    client
+        .get(USDA_SEARCH)
+        .query(&[("query", "apple"), ("pageSize", "1"), ("api_key", api_key)])
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
 }
 
 /// Look up a product on Open Food Facts (data under ODbL). None if the barcode is unknown.

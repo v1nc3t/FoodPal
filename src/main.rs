@@ -20,7 +20,8 @@ use views::{IngredientForm, RecipeForm, RowForm};
 struct AppState {
     db: Arc<Mutex<Connection>>,
     http: reqwest::Client,
-    usda_key: Arc<str>,
+    /// `FOODPAL_USDA_KEY` as found at startup (may be empty); a key saved in Settings wins over it, see `usda_key`.
+    usda_env: Arc<str>,
 }
 
 impl AppState {
@@ -71,19 +72,50 @@ fn app(state: AppState) -> Router {
         .route("/ingredients/{id}", post(update_ingredient))
         .route("/ingredients/{id}/edit", get(edit_ingredient))
         .route("/ingredients/{id}/delete", post(delete_ingredient))
+        .route("/settings", get(settings).post(save_settings))
+        .route("/settings/remove", post(remove_key))
         .route("/api/lookup", get(lookup))
         .route("/api/barcode/{code}", get(barcode))
         .fallback(|| async { AppError::NotFound })
         .with_state(state)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::var("FOODPAL_DB").unwrap_or_else(|_| "foodpal.db".into());
-    let addr = std::env::var("FOODPAL_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    // DEMO_KEY works without signing up but is heavily rate-limited.
-    let usda_key = std::env::var("FOODPAL_USDA_KEY").unwrap_or_else(|_| "DEMO_KEY".into());
-    let state = AppState { db: Arc::new(Mutex::new(db::open(&path)?)), http: nutrition::client()?, usda_key: usda_key.into() };
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    load_dotenv();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
+}
+
+/// An environment variable, or `default` if it is unset or empty (`FOODPAL_DB=` in a `.env` file means "not set").
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.into())
+}
+
+/// One `.env` line as (key, value): None for blank lines, `#` comments and lines without `=`.
+/// One pair of surrounding quotes is stripped from the value.
+fn parse_env_line(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.trim().split_once('=')?;
+    let (k, v) = (k.trim(), v.trim());
+    let v = ['"', '\''].into_iter().find_map(|q| v.strip_prefix(q)?.strip_suffix(q)).unwrap_or(v);
+    // NUL would make `set_var` panic.
+    (!k.is_empty() && !k.starts_with('#') && !k.contains('\0') && !v.contains('\0')).then_some((k, v))
+}
+
+/// Loads `.env` from the working directory, if there is one. Variables that are already set win over the file.
+fn load_dotenv() {
+    let Ok(text) = std::fs::read_to_string(".env") else { return };
+    for (k, v) in text.trim_start_matches('\u{feff}').lines().filter_map(parse_env_line) {
+        if std::env::var_os(k).is_none() {
+            // SAFETY: this runs first in `main`, before the tokio runtime exists, so no other thread can read the environment.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let path = env_or("FOODPAL_DB", "foodpal.db");
+    let addr = env_or("FOODPAL_ADDR", "0.0.0.0:8080");
+    let usda_env = std::env::var("FOODPAL_USDA_KEY").unwrap_or_default();
+    let state = AppState { db: Arc::new(Mutex::new(db::open(&path)?)), http: nutrition::client()?, usda_env: usda_env.into() };
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("FoodPal listening on http://{addr} (database: {path})");
     axum::serve(listener, app(state)).await?;
@@ -354,18 +386,127 @@ async fn delete_ingredient(State(s): State<AppState>, Path(id): Path<i64>) -> Re
     Ok((StatusCode::CONFLICT, page).into_response())
 }
 
+// ---------- settings ----------
+
+const USDA_KEY_SETTING: &str = "usda_api_key";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeySource {
+    Saved,
+    Env,
+    Demo,
+}
+
+impl KeySource {
+    fn label(self) -> &'static str {
+        match self {
+            KeySource::Saved => "Saved in settings",
+            KeySource::Env => "From environment (FOODPAL_USDA_KEY)",
+            KeySource::Demo => "Using DEMO_KEY",
+        }
+    }
+}
+
+/// The USDA API key to use and where it comes from: the key saved in Settings, else the environment's, else the shared DEMO_KEY.
+/// Empty values count as missing.
+fn usda_key(c: &Connection, env_key: &str) -> rusqlite::Result<(KeySource, String)> {
+    let saved = db::setting(c, USDA_KEY_SETTING)?.unwrap_or_default();
+    let (saved, env) = (saved.trim(), env_key.trim());
+    Ok(if !saved.is_empty() {
+        (KeySource::Saved, saved.into())
+    } else if !env.is_empty() {
+        (KeySource::Env, env.into())
+    } else {
+        (KeySource::Demo, "DEMO_KEY".into())
+    })
+}
+
+/// Four bullets plus the last 4 characters of the key; keys of 4 or fewer characters are not shown at all.
+fn mask_key(key: &str) -> String {
+    let n = key.chars().count();
+    let tail: String = if n > 4 { key.chars().skip(n - 4).collect() } else { String::new() };
+    format!("\u{2022}\u{2022}\u{2022}\u{2022}{tail}")
+}
+
+/// Trims and checks an API key. USDA keys are 40 letters and digits; the length is not enforced, only a sane cap.
+fn validate_api_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("Enter an API key.".into());
+    }
+    if key.len() > 100 || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("An API key has at most 100 characters and only letters and digits.".into());
+    }
+    Ok(key.to_string())
+}
+
+fn settings_page(s: &AppState, notice: Option<&str>, error: Option<&str>) -> Res<Html> {
+    let (source, key) = usda_key(&s.db(), &s.usda_env)?;
+    // The full key is never sent to the browser. DEMO_KEY is public, so it needs no mask.
+    let masked = (source != KeySource::Demo).then(|| mask_key(&key));
+    Ok(views::settings(source.label(), masked.as_deref(), source == KeySource::Saved, notice, error))
+}
+
+async fn settings(State(s): State<AppState>) -> Res<Html> {
+    settings_page(&s, None, None)
+}
+
+#[derive(Deserialize)]
+struct KeyForm {
+    #[serde(default)]
+    usda_api_key: String,
+}
+
+async fn save_settings(State(s): State<AppState>, Form(f): Form<KeyForm>) -> Res {
+    let key = match validate_api_key(&f.usda_api_key) {
+        Ok(k) => k,
+        Err(e) => return Ok((StatusCode::BAD_REQUEST, settings_page(&s, None, Some(&e))?).into_response()),
+    };
+    db::set_setting(&s.db(), USDA_KEY_SETTING, &key)?;
+    // The key stays saved whatever the test says; the test only tells the user whether it works.
+    // shortcut: re-renders after the POST instead of redirecting, so a browser refresh asks to resubmit the form.
+    let page = match nutrition::test_key(&s.http, &key).await {
+        Ok(()) => settings_page(&s, Some("Key saved and working."), None)?,
+        Err(e) => {
+            let msg = match e.status() {
+                Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => "Key saved, but USDA rejected it (check for typos).",
+                _ => "Key saved. Could not reach USDA to test it.",
+            };
+            // without_url: the request URL contains the API key.
+            eprintln!("key test failed: {}", e.without_url());
+            settings_page(&s, None, Some(msg))?
+        }
+    };
+    Ok(page.into_response())
+}
+
+async fn remove_key(State(s): State<AppState>) -> Res {
+    db::delete_setting(&s.db(), USDA_KEY_SETTING)?;
+    redirect("/settings")
+}
+
 // ---------- lookups ----------
 
-/// USDA FoodData Central name search. 429 tells the page that the key's rate limit is used up.
+/// USDA FoodData Central name search. 429 tells the page that the key's rate limit is used up, 403 that USDA rejected the key.
 async fn lookup(State(s): State<AppState>, Query(f): Query<Search>) -> Response {
     let q = f.q.trim();
     if q.is_empty() {
         return Json(serde_json::json!([])).into_response();
     }
-    match nutrition::lookup(&s.http, &s.usda_key, q).await {
+    // Resolved per lookup so a key saved in Settings applies at once. The guard must not live across the await below.
+    let key = usda_key(&s.db(), &s.usda_env);
+    let (_, key) = match key {
+        Ok(k) => k,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    match nutrition::lookup(&s.http, &key, q).await {
         Ok(hits) => Json(hits).into_response(),
         Err(e) => {
-            let status = if e.status() == Some(StatusCode::TOO_MANY_REQUESTS) { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
+            let status = match e.status() {
+                Some(StatusCode::TOO_MANY_REQUESTS) => StatusCode::TOO_MANY_REQUESTS,
+                Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => StatusCode::FORBIDDEN,
+                _ => StatusCode::BAD_GATEWAY,
+            };
             // without_url: the request URL contains the API key.
             eprintln!("lookup failed: {}", e.without_url());
             (status, Json(serde_json::json!([]))).into_response()
@@ -508,5 +649,76 @@ mod tests {
         f.fat = "0".into();
         f.name = " ".into();
         assert!(validate_ingredient(&f).is_err());
+    }
+
+    #[test]
+    fn usda_key_resolution() {
+        let c = Connection::open_in_memory().unwrap();
+        db::init(&c).unwrap();
+        let key = |env: &str| usda_key(&c, env).unwrap();
+        let demo = (KeySource::Demo, "DEMO_KEY".to_string());
+        assert_eq!(key(""), demo);
+        assert_eq!(key("  "), demo);
+        assert_eq!(key(" envkey "), (KeySource::Env, "envkey".into()));
+
+        // A saved key wins over the environment, an empty one is skipped.
+        db::set_setting(&c, USDA_KEY_SETTING, "").unwrap();
+        assert_eq!(key("envkey"), (KeySource::Env, "envkey".into()));
+        assert_eq!(key(""), demo);
+        db::set_setting(&c, USDA_KEY_SETTING, "saved1").unwrap();
+        assert_eq!(key("envkey"), (KeySource::Saved, "saved1".into()));
+        assert_eq!(key(""), (KeySource::Saved, "saved1".into()));
+
+        // Removing it falls back again, and the change is seen at once (nothing is cached).
+        db::delete_setting(&c, USDA_KEY_SETTING).unwrap();
+        assert_eq!(key("envkey"), (KeySource::Env, "envkey".into()));
+        assert_eq!(key(""), demo);
+    }
+
+    #[test]
+    fn api_key_validation() {
+        let forty = "0123456789abcdefABCDEF0123456789abcdefAB";
+        assert_eq!(validate_api_key(forty).unwrap(), forty);
+        assert_eq!(validate_api_key("  abc123\r\n").unwrap(), "abc123");
+        assert!(validate_api_key(&"a".repeat(100)).is_ok());
+        for bad in ["", "  ", "abc!", "a b", "ab-cd", "key\nkey", "k\u{e9}y", "\u{661}\u{662}", &"a".repeat(101)] {
+            assert!(validate_api_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn key_masking() {
+        assert_eq!(mask_key("0123456789abcdefmRtX"), "\u{2022}\u{2022}\u{2022}\u{2022}mRtX");
+        assert_eq!(mask_key("abcde"), "\u{2022}\u{2022}\u{2022}\u{2022}bcde");
+        // Short keys show nothing, not even their last characters.
+        for short in ["", "a", "abc", "abcd"] {
+            assert_eq!(mask_key(short), "\u{2022}\u{2022}\u{2022}\u{2022}", "{short:?}");
+        }
+        assert_eq!(mask_key("k\u{e9}y\u{e9}\u{e9}"), "\u{2022}\u{2022}\u{2022}\u{2022}\u{e9}y\u{e9}\u{e9}"); // counts characters, not bytes
+    }
+
+    #[test]
+    fn dotenv_line_parsing() {
+        for (line, want) in [
+            ("A=b", Some(("A", "b"))),
+            ("  A = b  ", Some(("A", "b"))),
+            ("A=b=c", Some(("A", "b=c"))), // split on the first =
+            ("A=", Some(("A", ""))),
+            (r#"A="b c""#, Some(("A", "b c"))),
+            ("A='b c'", Some(("A", "b c"))),
+            (r#"A= " b ""#, Some(("A", " b "))), // quotes keep inner spaces
+            (r#"A="b'"#, Some(("A", r#""b'"#))), // mismatched quotes stay
+            (r#"A=""#, Some(("A", r#"""#))),
+            (r#"A="'b'""#, Some(("A", "'b'"))), // only one pair is stripped
+            ("", None),
+            ("   ", None),
+            ("# A=b", None),
+            ("  #A=b", None),
+            ("no equals sign", None),
+            ("=b", None),
+            ("A=b\0", None),
+        ] {
+            assert_eq!(parse_env_line(line), want, "{line:?}");
+        }
     }
 }

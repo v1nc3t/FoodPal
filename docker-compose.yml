@@ -1,0 +1,18 @@
+services:
+  foodpal:
+    build: .
+    init: true
+    ports: ["8080:8080"]
+    volumes: ["foodpal-data:/data"]
+    env_file:
+      - path: .env
+        required: false
+    # Pinned so a FOODPAL_DB / FOODPAL_ADDR line in .env cannot move the database out of the volume or off the published port.
+    environment:
+      FOODPAL_DB: /data/foodpal.db
+      FOODPAL_ADDR: 0.0.0.0:8080
+    restart: unless-stopped
+volumes:
+  foodpal-data:
+    # Fixed name: otherwise Compose prefixes it with the directory name, and renaming the directory would start with an empty database.
+    name: foodpal-data

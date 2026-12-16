@@ -95,6 +95,7 @@ fn layout(title: &str, active: &str, body: Html) -> Html {
                         nav {
                             a href="/" aria-current=[(active == "recipes").then_some("page")] { "Recipes" }
                             a href="/ingredients" aria-current=[(active == "ingredients").then_some("page")] { "Ingredients" }
+                            a href="/settings" aria-current=[(active == "settings").then_some("page")] { "Settings" }
                         }
                     }
                 }
@@ -366,9 +367,12 @@ pub fn ingredients(list: &[Ingredient], q: &str, error: Option<&str>) -> Html {
     })
 }
 
+// XSS-SAFETY: hardcoded string, no user input (fetched values are only set through textContent).
 const LOOKUP_JS: Html = Html::from_already_escaped_const("
 const $ = id => document.getElementById(id), status = $('status'), out = $('hits');
 const fill = h => { for (const k of ['kcal', 'protein', 'fat', 'carbs']) $(k).value = h[k]; };
+// Opens in a new tab so the half-filled form is not lost.
+const settingsLink = () => { const a = document.createElement('a'); a.href = '/settings'; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'Settings'; return a; };
 
 $('lookup').onclick = async () => {
   const q = $('name').value.trim();
@@ -377,7 +381,8 @@ $('lookup').onclick = async () => {
   status.textContent = 'Searching...';
   try {
     const r = await fetch('/api/lookup?q=' + encodeURIComponent(q));
-    if (r.status === 429) { status.textContent = 'Lookup limit reached, set FOODPAL_USDA_KEY or enter values manually'; return; }
+    if (r.status === 429) { status.replaceChildren('Lookup limit reached. Add your own API key in ', settingsLink(), ', or enter values manually.'); return; }
+    if (r.status === 403) { status.replaceChildren('USDA rejected the API key. Check ', settingsLink(), '.'); return; }
     if (!r.ok) throw new Error(r.status);
     const hits = await r.json();
     status.textContent = hits.length ? 'Pick a result to fill in the values:' : 'No results, enter values manually.';
@@ -462,6 +467,37 @@ pub fn ingredient_form(action: &str, heading: &str, f: &IngredientForm, error: O
             }
         }
         script { (LOOKUP_JS) }
+    })
+}
+
+/// `source` says where the active USDA key comes from; `masked` is its masked form (never the key itself).
+/// `saved` is true when the key comes from the database, which is what "Remove" deletes.
+pub fn settings(source: &str, masked: Option<&str>, saved: bool, notice: Option<&str>, error: Option<&str>) -> Html {
+    layout("Settings", "settings", html! {
+        h1 { "Settings" }
+        (alert(error))
+        @if let Some(m) = notice { p.note role="status" { (m) } }
+        section.panel aria-labelledby="usda-title" {
+            h2 id="usda-title" { "USDA FoodData Central API key" }
+            p {
+                "Looking up nutrition by name uses USDA FoodData Central. Without a key of your own it shares the public DEMO_KEY (about 30 lookups per hour). "
+                "Get a free key at "
+                a href="https://fdc.nal.usda.gov/api-key-signup" rel="noopener" target="_blank" { "fdc.nal.usda.gov/api-key-signup" }
+                "."
+            }
+            p.key-status {
+                "Active key: " strong { (source) }
+                @if let Some(m) = masked { span.mask { (m) } }
+            }
+            form method="post" action="/settings" {
+                label for="usda_api_key" { "API key" }
+                div.field-row {
+                    input id="usda_api_key" name="usda_api_key" type="password" autocomplete="off" maxlength="100" required placeholder="Paste your API key";
+                    button.btn type="submit" { "Save" }
+                }
+            }
+            @if saved { div.actions { (post_button("/settings/remove", "Remove saved key", "danger sm", Some("Remove the saved API key?"))) } }
+        }
     })
 }
 
@@ -566,6 +602,10 @@ details.filter { margin-bottom: 1rem; padding: .25rem 1rem .5rem; background: va
 .filter summary { min-height: 2.5rem; padding: .5rem 0; font-weight: 600; cursor: pointer; }
 .filter .btn { margin-top: .5rem; }
 
+.panel > h2:first-child { margin-top: 0; }
+.key-status { margin-bottom: .25rem; }
+.mask { margin-left: .5rem; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
 .lookup { margin-top: 1.25rem; padding: 1rem; background: var(--tile); border: 1px solid var(--line); border-radius: var(--r); }
 .lookup h2 { margin: 0 0 .25rem; font-size: 1rem; }
 .lookup input { background: var(--card); }
@@ -624,6 +664,8 @@ a.step:hover { background: var(--tile); }
 }
 @media (max-width: 560px) {
   h1 { font-size: 1.5rem; }
+  nav { width: 100%; }
+  nav a { flex: 1; padding-inline: .5rem; text-align: center; }
   .grid2 { grid-template-columns: 1fr; }
   .row { grid-template-columns: 1fr 1fr; padding-bottom: .75rem; margin-bottom: .75rem; border-bottom: 1px solid var(--line); }
   .row select:first-child, .row .remove { grid-column: 1 / -1; }
