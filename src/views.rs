@@ -1,9 +1,8 @@
 //! HTML pages (maud) and the embedded stylesheet.
 
-use crate::db::{Ingredient, Item, Recipe};
+use crate::db::{ALLERGENS, Ingredient, Item, Recipe};
 use crate::nutrition::{self, UNITS, fmt_qty};
 use maud::{DOCTYPE, Html, html};
-use serde::Deserialize;
 
 /// Raw recipe form fields, kept as strings so a rejected form can be shown again as typed.
 #[derive(Default)]
@@ -43,20 +42,20 @@ impl RecipeForm {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Default)]
 pub struct IngredientForm {
     pub name: String,
     pub kcal: String,
     pub protein: String,
     pub fat: String,
     pub carbs: String,
+    pub allergens: Vec<&'static str>,
 }
 
 impl IngredientForm {
     pub fn blank() -> Self {
         let zero = || "0".to_string();
-        IngredientForm { name: String::new(), kcal: zero(), protein: zero(), fat: zero(), carbs: zero() }
+        IngredientForm { kcal: zero(), protein: zero(), fat: zero(), carbs: zero(), ..Default::default() }
     }
 }
 
@@ -68,6 +67,7 @@ impl From<&Ingredient> for IngredientForm {
             protein: i.protein.to_string(),
             fat: i.fat.to_string(),
             carbs: i.carbs.to_string(),
+            allergens: i.allergens.clone(),
         }
     }
 }
@@ -85,7 +85,13 @@ fn layout(title: &str, active: &str, body: Html) -> Html {
             body {
                 header {
                     div.wrap {
-                        a.brand href="/" { "FoodPal" }
+                        a.brand href="/" {
+                            svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" {
+                                circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2" {}
+                                circle cx="12" cy="12" r="5" fill="currentColor" {}
+                            }
+                            "FoodPal"
+                        }
                         nav {
                             a href="/" aria-current=[(active == "recipes").then_some("page")] { "Recipes" }
                             a href="/ingredients" aria-current=[(active == "ingredients").then_some("page")] { "Ingredients" }
@@ -129,20 +135,74 @@ fn servings_label(n: i64) -> &'static str {
     if n == 1 { "serving" } else { "servings" }
 }
 
-pub fn index(rows: &[(Recipe, f64)], q: &str) -> Html {
+/// Labels of the given allergen keys, in `ALLERGENS` order.
+fn labels(keys: &[&str]) -> Vec<&'static str> {
+    ALLERGENS.iter().filter(|(k, _)| keys.contains(k)).map(|(_, l)| *l).collect()
+}
+
+fn chips(keys: &[&str]) -> Html {
+    html! {
+        @if !keys.is_empty() {
+            div.chips { span.sr { "Allergens: " } @for l in labels(keys) { span.chip { (l) } } }
+        }
+    }
+}
+
+/// One checkbox per allergen, all named `name`; `selected` are ticked.
+fn allergen_checks(name: &str, selected: &[&str]) -> Html {
+    html! {
+        div.checks {
+            @for (key, label) in ALLERGENS {
+                label.check { input type="checkbox" name=(name) value=(key) checked[selected.contains(&key)]; span { (label) } }
+            }
+        }
+    }
+}
+
+pub fn index(rows: &[(Recipe, f64, Vec<&'static str>)], q: &str, free_of: &[&str]) -> Html {
     layout("Recipes", "recipes", html! {
-        (search_bar("/", q, "Search recipes", "/recipes/new", "New recipe"))
+        form method="get" action="/" role="search" {
+            div.toolbar {
+                div.search {
+                    label.sr for="q" { "Search recipes" }
+                    input id="q" type="search" name="q" value=(q) placeholder="Search recipes";
+                    button.btn.secondary type="submit" { "Search" }
+                }
+                a.btn href="/recipes/new" { "New recipe" }
+            }
+            details.filter open[!free_of.is_empty()] {
+                summary { "Filter allergens" }
+                p.muted { "Hide recipes that contain any ticked allergen." }
+                (allergen_checks("free_of", free_of))
+                button.btn.secondary type="submit" { "Apply filter" }
+            }
+        }
+        @if !free_of.is_empty() {
+            // shortcut: Clear resets the search box too, so it needs no URL-encoding of the query.
+            p.hint { "Hiding recipes with: " strong { (labels(free_of).join(", ")) } a href="/" { "Clear" } }
+        }
         @if rows.is_empty() {
-            p.muted { @if q.is_empty() { "No recipes yet. Create your first one!" } @else { "No recipes match your search." } }
+            div.empty {
+                @if q.is_empty() && free_of.is_empty() {
+                    h2 { "No recipes yet" }
+                    p.muted { "Create your first recipe and it will show up here." }
+                    a.btn href="/recipes/new" { "New recipe" }
+                } @else {
+                    h2 { "No recipes match" }
+                    p.muted { "Try another search or fewer allergen filters." }
+                    a.btn.secondary href="/" { "Show all recipes" }
+                }
+            }
         }
         div.cards {
-            @for (r, kcal) in rows {
+            @for (r, kcal, allergens) in rows {
                 a.card href={"/recipes/" (r.id)} {
-                    h2 {
-                        (r.title)
-                        @if r.favorite { " " span.star role="img" aria-label="Favorite" { "\u{2605}" } }
+                    div.card-top {
+                        h2 { (r.title) }
+                        @if r.favorite { span.star role="img" aria-label="Favorite" { "\u{2605}" } }
                     }
-                    p.muted { (r.servings) " " (servings_label(r.servings)) " \u{b7} " (fmt_qty(kcal.round())) " kcal per serving" }
+                    p.meta { (r.servings) " " (servings_label(r.servings)) " \u{b7} " (fmt_qty(kcal.round())) " kcal/serving" }
+                    (chips(allergens))
                 }
             }
         }
@@ -204,37 +264,37 @@ pub fn recipe_form(action: &str, heading: &str, f: &RecipeForm, ings: &[Ingredie
     })
 }
 
-fn nutrition_row(label: &str, unit: &str, whole: f64, per_serving: f64) -> Html {
-    html! {
-        tr {
-            th scope="row" { (label) }
-            td.num { (fmt_qty(whole)) " " (unit) }
-            td.num { (fmt_qty(per_serving)) " " (unit) }
-        }
-    }
-}
-
 /// `n` is the number of servings to display (quantities and totals are rescaled to it).
-pub fn recipe(r: &Recipe, items: &[Item], n: i64) -> Html {
+pub fn recipe(r: &Recipe, items: &[Item], n: i64, allergens: &[&str]) -> Html {
     let base = nutrition::totals(items);
     let whole = base.scaled(n as f64 / r.servings as f64);
     let per = base.scaled(1.0 / r.servings as f64);
     let id = r.id;
+    let one = |v: f64| fmt_qty((v * 10.0).round() / 10.0);
+    let stats = [("Calories", "kcal", per.kcal.round()), ("Protein", "g", per.protein), ("Fat", "g", per.fat), ("Carbs", "g", per.carbs)];
     layout(&r.title, "recipes", html! {
-        h1 {
+        h1.title {
             (r.title)
-            @if r.favorite { " " span.star role="img" aria-label="Favorite" { "\u{2605}" } }
+            @if r.favorite { span.star role="img" aria-label="Favorite" { "\u{2605}" } }
         }
         div.actions {
             a.btn href={"/recipes/" (id) "/edit"} { "Edit" }
             (post_button(&format!("/recipes/{id}/favorite"), if r.favorite { "Remove favorite" } else { "Add to favorites" }, "secondary", None))
             (post_button(&format!("/recipes/{id}/clone"), "Clone", "secondary", None))
-            (post_button(&format!("/recipes/{id}/delete"), "Delete", "danger", Some("Delete this recipe?")))
+            span.push { (post_button(&format!("/recipes/{id}/delete"), "Delete", "danger", Some("Delete this recipe?"))) }
         }
         form.scale method="get" action={"/recipes/" (id)} {
             label for="servings" { "Servings" }
-            input id="servings" name="servings" type="number" min="1" step="1" value=(n);
-            button.btn.secondary type="submit" { "Update" }
+            div.stepper {
+                @if n > 1 {
+                    a.step href={"/recipes/" (id) "?servings=" (n - 1)} aria-label="Fewer servings" { "\u{2212}" }
+                } @else {
+                    span.step.off aria-hidden="true" { "\u{2212}" }
+                }
+                input id="servings" name="servings" type="number" inputmode="numeric" min="1" step="1" value=(n);
+                a.step href={"/recipes/" (id) "?servings=" (n.saturating_add(1))} aria-label="More servings" { "+" }
+            }
+            button.btn.secondary.sm type="submit" { "Update" }
         }
         h2 { "Ingredients" }
         @if items.is_empty() {
@@ -242,27 +302,21 @@ pub fn recipe(r: &Recipe, items: &[Item], n: i64) -> Html {
         } @else {
             ul.ingredients {
                 @for i in items {
-                    li { strong { (fmt_qty(nutrition::scale(i.quantity, r.servings, n))) " " (i.unit) } " " (i.ingredient.name) }
+                    li { span.qty { (fmt_qty(nutrition::scale(i.quantity, r.servings, n))) " " (i.unit) } span { (i.ingredient.name) } }
                 }
             }
         }
-        h2 { "Nutrition" }
-        div.table-wrap {
-            table {
-                thead {
-                    tr {
-                        th { span.sr { "Nutrient" } }
-                        th.num { "Total" }
-                        th.num { "Per serving" }
-                    }
-                }
-                tbody {
-                    (nutrition_row("Calories", "kcal", whole.kcal.round(), per.kcal.round()))
-                    (nutrition_row("Protein", "g", whole.protein, per.protein))
-                    (nutrition_row("Fat", "g", whole.fat, per.fat))
-                    (nutrition_row("Carbs", "g", whole.carbs, per.carbs))
-                }
+        h2 { "Allergens" }
+        @if allergens.is_empty() { p.muted { "No known allergens" } } @else { (chips(allergens)) }
+        h2 { "Nutrition " span.sub { "per serving" } }
+        div.stats {
+            @for (label, unit, value) in stats {
+                div.stat { strong.num { (one(value)) span.unit { (unit) } } span.lbl { (label) } }
             }
+        }
+        p.muted.total {
+            "Total for " (n) " " (servings_label(n)) ": " (fmt_qty(whole.kcal.round())) " kcal \u{b7} " (one(whole.protein)) " g protein \u{b7} "
+            (one(whole.fat)) " g fat \u{b7} " (one(whole.carbs)) " g carbs"
         }
         @if base.skipped { p.muted { "Some ingredients counted by piece are not included." } }
         @let steps: Vec<&str> = r.steps.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -278,35 +332,33 @@ pub fn ingredients(list: &[Ingredient], q: &str, error: Option<&str>) -> Html {
         (search_bar("/ingredients", q, "Search ingredients", "/ingredients/new", "New ingredient"))
         (alert(error))
         @if list.is_empty() {
-            p.muted { @if q.is_empty() { "No ingredients yet." } @else { "No ingredients match your search." } }
+            div.empty {
+                @if q.is_empty() {
+                    h2 { "No ingredients yet" }
+                    p.muted { "Add ingredients with their nutrition, then use them in recipes." }
+                    a.btn href="/ingredients/new" { "New ingredient" }
+                } @else {
+                    h2 { "No ingredients match" }
+                    p.muted { "Try another search." }
+                }
+            }
         } @else {
-            div.table-wrap {
-                table {
-                    caption { "Nutrition per 100 g" }
-                    thead {
-                        tr {
-                            th { "Name" }
-                            th.num { "kcal" }
-                            th.num { "Protein (g)" }
-                            th.num { "Fat (g)" }
-                            th.num { "Carbs (g)" }
-                            th { span.sr { "Actions" } }
-                        }
-                    }
-                    tbody {
-                        @for i in list {
-                            tr {
-                                th scope="row" { (i.name) }
-                                td.num { (fmt_qty(i.kcal)) }
-                                td.num { (fmt_qty(i.protein)) }
-                                td.num { (fmt_qty(i.fat)) }
-                                td.num { (fmt_qty(i.carbs)) }
-                                td.num {
-                                    a.btn.secondary href={"/ingredients/" (i.id) "/edit"} { "Edit" }
-                                    (post_button(&format!("/ingredients/{}/delete", i.id), "Delete", "danger", Some("Delete this ingredient?")))
-                                }
+            p.muted { "Nutrition per 100 g" }
+            ul.list {
+                @for i in list {
+                    li.item {
+                        div.item-head {
+                            strong.item-name { (i.name) }
+                            div.item-actions {
+                                a.btn.secondary.sm href={"/ingredients/" (i.id) "/edit"} { "Edit" }
+                                (post_button(&format!("/ingredients/{}/delete", i.id), "Delete", "danger sm", Some("Delete this ingredient?")))
                             }
                         }
+                        p.item-stats {
+                            (fmt_qty(i.kcal)) " kcal \u{b7} " (fmt_qty(i.protein)) " g protein \u{b7} "
+                            (fmt_qty(i.fat)) " g fat \u{b7} " (fmt_qty(i.carbs)) " g carbs"
+                        }
+                        (chips(&i.allergens))
                     }
                 }
             }
@@ -315,35 +367,65 @@ pub fn ingredients(list: &[Ingredient], q: &str, error: Option<&str>) -> Html {
 }
 
 const LOOKUP_JS: Html = Html::from_already_escaped_const("
-const out = document.getElementById('hits');
-document.getElementById('lookup').onclick = async () => {
-  const q = document.getElementById('name').value.trim();
-  if (!q) { out.textContent = 'Type a name first.'; return; }
-  out.textContent = 'Searching...';
+const $ = id => document.getElementById(id), status = $('status'), out = $('hits');
+const fill = h => { for (const k of ['kcal', 'protein', 'fat', 'carbs']) $(k).value = h[k]; };
+
+$('lookup').onclick = async () => {
+  const q = $('name').value.trim();
+  out.replaceChildren();
+  if (!q) { status.textContent = 'Type a name first.'; return; }
+  status.textContent = 'Searching...';
   try {
     const r = await fetch('/api/lookup?q=' + encodeURIComponent(q));
+    if (r.status === 429) { status.textContent = 'Lookup limit reached, set FOODPAL_USDA_KEY or enter values manually'; return; }
     if (!r.ok) throw new Error(r.status);
     const hits = await r.json();
-    out.textContent = hits.length ? 'Pick a result to fill in the values:' : 'No results, enter values manually.';
+    status.textContent = hits.length ? 'Pick a result to fill in the values:' : 'No results, enter values manually.';
     for (const h of hits) {
-      const b = document.createElement('button');
+      const b = document.createElement('button'), n = document.createElement('strong'), d = document.createElement('span');
       b.type = 'button';
-      b.className = 'btn secondary';
-      b.textContent = h.name + ' (' + Math.round(h.kcal) + ' kcal/100 g)';
-      b.onclick = () => { for (const k of ['kcal', 'protein', 'fat', 'carbs']) document.getElementById(k).value = h[k]; };
+      b.className = 'hit';
+      n.textContent = h.name;
+      d.textContent = Math.round(h.kcal) + ' kcal \\u00b7 ' + h.protein + ' g protein \\u00b7 ' + h.fat + ' g fat \\u00b7 ' + h.carbs + ' g carbs';
+      b.append(n, d);
+      b.onclick = () => fill(h);
       out.append(b);
     }
   } catch (e) {
-    out.textContent = 'Lookup failed, enter values manually';
+    status.textContent = 'Lookup failed, enter values manually';
   }
 };
+
+$('scan').onclick = async () => {
+  const code = $('barcode').value.trim();
+  out.replaceChildren();
+  if (!/^[0-9]{8,14}$/.test(code)) { status.textContent = 'Enter a barcode of 8 to 14 digits.'; return; }
+  status.textContent = 'Looking up barcode...';
+  try {
+    const r = await fetch('/api/barcode/' + code);
+    if (r.status === 404) { status.textContent = 'No product found for this barcode'; return; }
+    if (!r.ok) throw new Error(r.status);
+    const p = await r.json();
+    if (!$('name').value.trim()) $('name').value = p.name;
+    fill(p);
+    for (const c of document.querySelectorAll('input[name=allergens]')) c.checked = p.allergens.includes(c.value);
+    status.textContent = 'Filled from Open Food Facts' + (p.name ? ': ' + p.name : '');
+  } catch (e) {
+    status.textContent = 'Lookup failed, enter values manually';
+  }
+};
+
+// Enter in the barcode box looks it up instead of saving the form.
+$('barcode').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('scan').click(); } };
 ");
 
 pub fn ingredient_form(action: &str, heading: &str, f: &IngredientForm, error: Option<&str>) -> Html {
     let num = |id: &str, label: &str, value: &str| {
         html! {
-            label for=(id) { (label) }
-            input id=(id) name=(id) type="number" min="0" step="any" required value=(value);
+            div {
+                label for=(id) { (label) }
+                input id=(id) name=(id) type="number" min="0" step="any" required value=(value);
+            }
         }
     };
     layout(heading, "ingredients", html! {
@@ -352,15 +434,28 @@ pub fn ingredient_form(action: &str, heading: &str, f: &IngredientForm, error: O
         form.panel method="post" action=(action) {
             label for="name" { "Name" }
             input id="name" name="name" required value=(f.name);
-            p {
+            div.lookup role="group" aria-labelledby="lookup-title" {
+                h2 id="lookup-title" { "Fill from database" }
+                p.muted { "Search by the name above in USDA FoodData Central, or look up a barcode on Open Food Facts." }
                 button.btn.secondary id="lookup" type="button" { "Look up nutrition" }
-                " (uses Open Food Facts)"
+                label for="barcode" { "Barcode" }
+                div.field-row {
+                    input id="barcode" type="text" inputmode="numeric" maxlength="14" autocomplete="off" placeholder="e.g. 3017624010701";
+                    button.btn.secondary id="scan" type="button" { "Look up barcode" }
+                }
+                p.status.muted id="status" aria-live="polite" {}
+                div.hits id="hits" {}
             }
-            div id="hits" class="hits" aria-live="polite" {}
-            (num("kcal", "Calories (kcal per 100 g)", &f.kcal))
-            (num("protein", "Protein (g per 100 g)", &f.protein))
-            (num("fat", "Fat (g per 100 g)", &f.fat))
-            (num("carbs", "Carbs (g per 100 g)", &f.carbs))
+            div.grid2 {
+                (num("kcal", "Calories (kcal per 100 g)", &f.kcal))
+                (num("protein", "Protein (g per 100 g)", &f.protein))
+                (num("fat", "Fat (g per 100 g)", &f.fat))
+                (num("carbs", "Carbs (g per 100 g)", &f.carbs))
+            }
+            fieldset {
+                legend { "Allergens" }
+                (allergen_checks("allergens", &f.allergens))
+            }
             div.actions {
                 button.btn type="submit" { "Save" }
                 a.btn.secondary href="/ingredients" { "Cancel" }
@@ -387,77 +482,153 @@ pub fn server_error() -> Html {
 }
 
 pub const CSS: &str = r#"
-:root { color-scheme: light dark; --bg: #f4f5f2; --card: #fff; --text: #1d2420; --muted: #5b655f; --line: #d9dfd9;
-  --accent: #2f7d4f; --on-accent: #fff; --danger: #b3261e; --star: #9a6700; }
+:root { color-scheme: light dark; --bg: #f4f5f1; --card: #fff; --tile: #eef3ee; --text: #1c241f; --muted: #56615a;
+  --line: #dfe4de; --line-strong: #b4beb6; --accent: #2f7d4f; --accent-hover: #256640; --on-accent: #fff; --danger: #b3261e; --star: #9a6700;
+  --chip-bg: #fdf0d0; --chip-text: #6a4100; --chip-line: #ecce8a;
+  --shadow: 0 1px 2px rgb(20 40 28 / .06), 0 1px 3px rgb(20 40 28 / .08); --lift: 0 8px 24px rgb(20 40 28 / .14);
+  --r: 12px; --r-sm: 8px; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #121613; --card: #1b211d; --text: #e6ebe7; --muted: #a3ada6; --line: #2f3832;
-    --accent: #5fbf86; --on-accent: #0e1a12; --danger: #f2877f; --star: #f0b429; }
+  :root { --bg: #111612; --card: #1a211c; --tile: #222b24; --text: #e7ece8; --muted: #a2ada5; --line: #2c352f; --line-strong: #4b5850;
+    --accent: #5fbf86; --accent-hover: #7bd09f; --on-accent: #0d1a12; --danger: #f2877f; --star: #f0b429;
+    --chip-bg: #3a2b0c; --chip-text: #f6d28a; --chip-line: #6b4f17;
+    --shadow: 0 1px 2px rgb(0 0 0 / .4); --lift: 0 8px 24px rgb(0 0 0 / .5); }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 a { color: var(--accent); }
-h1 { font-size: 1.75rem; margin: 0 0 1rem; }
-h2 { font-size: 1.2rem; margin: 1.75rem 0 .5rem; }
-.wrap { max-width: 900px; margin: 0 auto; padding: 0 1rem; }
+h1 { font-size: 1.75rem; line-height: 1.25; margin: 0 0 1rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.15rem; margin: 2rem 0 .5rem; }
+p { margin: 0 0 1rem; }
+.wrap { max-width: 960px; margin: 0 auto; padding: 0 1rem; }
 main.wrap { padding-top: 1.5rem; padding-bottom: 3rem; }
-header { background: var(--card); border-bottom: 1px solid var(--line); }
-header .wrap { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-top: .75rem; padding-bottom: .75rem; }
-.brand { font-weight: 700; font-size: 1.25rem; text-decoration: none; }
-nav { display: flex; gap: .25rem; }
-nav a { padding: .4rem .75rem; border-radius: .5rem; color: var(--text); text-decoration: none; }
-nav a[aria-current] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .muted { color: var(--muted); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .star { color: var(--star); }
 
-.btn { display: inline-block; padding: .5rem 1rem; border: 1px solid var(--accent); border-radius: .5rem; background: var(--accent);
-  color: var(--on-accent); font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
-.btn.secondary { background: transparent; color: var(--accent); }
-.btn.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
-.btn:hover { opacity: .8; }
+header { background: var(--card); border-bottom: 1px solid var(--line); box-shadow: var(--shadow); }
+header .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; padding-top: .5rem; padding-bottom: .5rem; }
+.brand { display: flex; align-items: center; gap: .5rem; font-weight: 700; font-size: 1.2rem; color: var(--text); text-decoration: none; }
+.brand svg { color: var(--accent); }
+nav { display: flex; gap: .25rem; }
+nav a { padding: .4rem .9rem; border-radius: 999px; color: var(--muted); font-weight: 600; text-decoration: none; }
+nav a:hover { background: var(--tile); color: var(--text); }
+nav a[aria-current] { background: var(--accent); color: var(--on-accent); }
 
-.toolbar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between; margin-bottom: 1.25rem; }
-.search { display: flex; gap: .5rem; flex: 1; min-width: 14rem; }
-.actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 1rem 0 0; }
-td .btn { margin-left: .25rem; padding: .3rem .7rem; }
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 2.5rem; padding: .5rem 1rem; border: 1px solid var(--accent);
+  border-radius: var(--r-sm); background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 600; line-height: 1.25; text-decoration: none; cursor: pointer; }
+.btn:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn.secondary { background: var(--card); color: var(--text); border-color: var(--line-strong); }
+.btn.secondary:hover { background: var(--card); border-color: var(--accent); color: var(--accent); }
+.btn.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
+.btn.danger:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); border-color: var(--danger); }
+.btn.sm { min-height: 2rem; padding: .25rem .75rem; font-size: .9rem; }
 form.inline { display: inline; margin: 0; }
 
-.cards { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
-.card, .panel, .table-wrap { background: var(--card); border: 1px solid var(--line); border-radius: .75rem; }
-.card { display: block; padding: 1rem; color: inherit; text-decoration: none; }
-a.card:hover { border-color: var(--accent); }
-.card h2 { margin: 0 0 .25rem; font-size: 1.1rem; }
-.card p { margin: 0; }
+.toolbar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between; margin-bottom: 1rem; }
+.search { display: flex; gap: .5rem; flex: 1; min-width: min(14rem, 100%); }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 1rem 0 0; }
+.actions .push { margin-left: auto; }
+h1.title { display: flex; align-items: center; gap: .5rem; margin-bottom: .5rem; }
+
+.card, .panel, .stat, .list, .ingredients, .steps { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
+.cards { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); }
+.card { display: flex; flex-direction: column; gap: .5rem; padding: 1rem 1.25rem; color: inherit; text-decoration: none; }
+a.card:hover, a.card:focus-visible { border-color: var(--accent); box-shadow: var(--lift); transform: translateY(-2px); }
+.card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; }
+.card h2 { margin: 0; font-size: 1.1rem; line-height: 1.3; overflow-wrap: anywhere; }
+.meta { margin: 0; color: var(--muted); font-size: .9rem; }
+.card .chips { margin-top: auto; }
 .panel { padding: 1rem 1.25rem 1.25rem; }
+.empty { padding: 2.5rem 1rem; text-align: center; background: var(--card); border: 1px dashed var(--line-strong); border-radius: var(--r); }
+.empty h2 { margin: 0 0 .25rem; }
+
+.chips { display: flex; flex-wrap: wrap; gap: .25rem; }
+.chip { display: inline-block; padding: 0 .6rem; border: 1px solid var(--chip-line); border-radius: 999px; background: var(--chip-bg);
+  color: var(--chip-text); font-size: .8rem; font-weight: 600; line-height: 1.5; }
+.card .chip { padding: 0 .5rem; font-size: .75rem; }
+.hint { display: flex; flex-wrap: wrap; gap: .25rem .5rem; padding: .5rem .75rem; border-radius: var(--r-sm); background: var(--chip-bg); color: var(--chip-text); }
+.hint a { margin-left: auto; color: inherit; font-weight: 600; }
 
 label { display: block; font-weight: 600; margin: 1rem 0 .25rem; }
 label.sr { margin: 0; }
-input, select, textarea { width: 100%; padding: .5rem .6rem; border: 1px solid var(--muted); border-radius: .5rem;
+input, select, textarea { width: 100%; min-height: 2.5rem; padding: .5rem .75rem; border: 1px solid var(--line-strong); border-radius: var(--r-sm);
   background: var(--bg); color: var(--text); font: inherit; }
-fieldset { border: 1px solid var(--line); border-radius: .5rem; padding: .75rem; margin: 1rem 0 0; }
+input[type=checkbox] { flex: none; width: 1.15rem; min-height: 0; height: 1.15rem; margin: 0; accent-color: var(--accent); }
+fieldset { min-width: 0; border: 1px solid var(--line); border-radius: var(--r-sm); padding: .75rem; margin: 1.25rem 0 0; }
 legend { font-weight: 600; padding: 0 .25rem; }
 .row { display: grid; grid-template-columns: 1fr 7rem 6rem auto; gap: .5rem; margin-bottom: .5rem; }
-.hits { display: flex; flex-direction: column; align-items: flex-start; gap: .4rem; margin-bottom: .5rem; }
-.scale { display: flex; gap: .5rem; align-items: center; margin: 1rem 0; }
-.scale label { margin: 0; }
-.scale input { width: 6rem; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 1rem; }
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: .125rem .5rem; }
+.check { display: flex; align-items: center; gap: .5rem; min-height: 2.5rem; margin: 0; padding: 0 .5rem; border-radius: var(--r-sm); font-weight: 500; cursor: pointer; }
+.check:hover { background: var(--tile); }
+details.filter { margin-bottom: 1rem; padding: .25rem 1rem .5rem; background: var(--card); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
+.filter summary { min-height: 2.5rem; padding: .5rem 0; font-weight: 600; cursor: pointer; }
+.filter .btn { margin-top: .5rem; }
 
-.error, .note { background: var(--card); padding: .75rem 1rem; border-radius: .25rem; border-left: 4px solid var(--accent); }
+.lookup { margin-top: 1.25rem; padding: 1rem; background: var(--tile); border: 1px solid var(--line); border-radius: var(--r); }
+.lookup h2 { margin: 0 0 .25rem; font-size: 1rem; }
+.lookup input { background: var(--card); }
+.lookup p { margin-bottom: .75rem; }
+.field-row { display: flex; gap: .5rem; }
+.field-row input { flex: 1; min-width: 0; }
+.lookup p.status { margin: 0; }
+.lookup p.status:not(:empty) { margin-top: .75rem; }
+.hits { display: grid; gap: .5rem; }
+.hits:not(:empty) { margin-top: .5rem; }
+.hit { display: flex; flex-direction: column; gap: .125rem; width: 100%; padding: .5rem .75rem; border: 1px solid var(--line-strong); border-radius: var(--r-sm);
+  background: var(--card); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.hit:hover { border-color: var(--accent); }
+.hit span { color: var(--muted); font-size: .875rem; }
+
+.error, .note { margin: 0 0 1rem; padding: .75rem 1rem; background: var(--card); border-left: 4px solid var(--accent); border-radius: var(--r-sm); box-shadow: var(--shadow); }
 .error { border-left-color: var(--danger); color: var(--danger); font-weight: 600; }
 
-.table-wrap { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; }
-caption { text-align: left; padding: .6rem .75rem 0; color: var(--muted); }
-th, td { padding: .6rem .75rem; border-bottom: 1px solid var(--line); text-align: left; }
-tbody tr:last-child > * { border-bottom: 0; }
-.num { text-align: right; white-space: nowrap; }
-ul.ingredients { padding-left: 1.25rem; }
-ol.steps { padding-left: 1.5rem; }
-ol.steps li { margin-bottom: .5rem; }
+.scale { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin: 1.25rem 0 0; }
+.scale label { margin: 0; }
+.stepper { display: inline-flex; background: var(--card); border: 1px solid var(--line-strong); border-radius: var(--r-sm); overflow: hidden; }
+.stepper:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
+.stepper input { width: 3.5rem; border: 0; border-radius: 0; background: transparent; text-align: center; -moz-appearance: textfield; outline: none; }
+.stepper input::-webkit-inner-spin-button, .stepper input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.step { display: flex; align-items: center; justify-content: center; width: 2.5rem; color: var(--accent); font-size: 1.25rem; font-weight: 700; text-decoration: none; user-select: none; }
+a.step:hover { background: var(--tile); }
+.step.off { color: var(--muted); opacity: .5; }
 
+.ingredients { list-style: none; margin: 0; padding: .25rem 1.25rem; }
+.ingredients li { display: grid; grid-template-columns: 7rem 1fr; gap: 1rem; padding: .6rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.ingredients li:last-child { border-bottom: 0; }
+.qty { font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
+.stats { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr)); }
+.stat { display: flex; flex-direction: column; padding: .75rem 1rem; }
+.stat .num { font-size: 1.75rem; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.unit { margin-left: .25rem; color: var(--muted); font-size: .9rem; font-weight: 600; }
+.stat .lbl { color: var(--muted); font-size: .85rem; }
+.sub { color: var(--muted); font-size: .9rem; font-weight: 400; }
+.total { margin-top: .75rem; font-size: .9rem; }
+.steps { margin: 0; padding: 1rem 1.25rem 1rem 2.75rem; }
+.steps li { padding-left: .25rem; margin-bottom: .75rem; line-height: 1.6; overflow-wrap: anywhere; }
+.steps li:last-child { margin-bottom: 0; }
+.steps li::marker { color: var(--accent); font-weight: 700; }
+
+.list { list-style: none; margin: 0; padding: 0; overflow: hidden; }
+.item { padding: .75rem 1.25rem; border-bottom: 1px solid var(--line); }
+.item:last-child { border-bottom: 0; }
+.item-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.item-name { min-width: 0; overflow-wrap: anywhere; }
+.item-actions { display: flex; flex: none; gap: .5rem; }
+.item-stats { margin: .125rem 0 .25rem; color: var(--muted); font-size: .9rem; }
+.item .chips { margin-top: .25rem; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .btn, .card, nav a, .step, .check, .hit { transition: background-color .15s, border-color .15s, color .15s, box-shadow .2s, transform .2s; }
+}
 @media (max-width: 560px) {
-  .row { grid-template-columns: 1fr 1fr; }
+  h1 { font-size: 1.5rem; }
+  .grid2 { grid-template-columns: 1fr; }
+  .row { grid-template-columns: 1fr 1fr; padding-bottom: .75rem; margin-bottom: .75rem; border-bottom: 1px solid var(--line); }
   .row select:first-child, .row .remove { grid-column: 1 / -1; }
+  .field-row { flex-wrap: wrap; }
+  .field-row input { flex-basis: 100%; }
+  .actions .push { margin-left: 0; }
 }
 "#;

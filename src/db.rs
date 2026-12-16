@@ -2,6 +2,35 @@
 
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 
+/// The 14 EU allergens as (key, label); the single source of truth for storage, forms and display.
+pub const ALLERGENS: [(&str, &str); 14] = [
+    ("gluten", "Gluten"),
+    ("crustaceans", "Crustaceans"),
+    ("eggs", "Eggs"),
+    ("fish", "Fish"),
+    ("peanuts", "Peanuts"),
+    ("soy", "Soy"),
+    ("milk", "Milk"),
+    ("nuts", "Tree nuts"),
+    ("celery", "Celery"),
+    ("mustard", "Mustard"),
+    ("sesame", "Sesame"),
+    ("sulphites", "Sulphites"),
+    ("lupin", "Lupin"),
+    ("molluscs", "Molluscs"),
+];
+
+/// Keeps only known allergen keys, without duplicates, in `ALLERGENS` order.
+pub fn known_allergens<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
+    let keys: Vec<&str> = keys.into_iter().collect();
+    ALLERGENS.iter().map(|(k, _)| *k).filter(|k| keys.contains(k)).collect()
+}
+
+/// Union of the allergens of all ingredients of a recipe.
+pub fn recipe_allergens(items: &[Item]) -> Vec<&'static str> {
+    known_allergens(items.iter().flat_map(|i| i.ingredient.allergens.iter().copied()))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ingredient {
     pub id: i64,
@@ -10,6 +39,7 @@ pub struct Ingredient {
     pub protein: f64,
     pub fat: f64,
     pub carbs: f64,
+    pub allergens: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,7 +82,8 @@ pub fn init(c: &Connection) -> Result<()> {
              kcal REAL NOT NULL DEFAULT 0,
              protein REAL NOT NULL DEFAULT 0,
              fat REAL NOT NULL DEFAULT 0,
-             carbs REAL NOT NULL DEFAULT 0
+             carbs REAL NOT NULL DEFAULT 0,
+             allergens TEXT NOT NULL DEFAULT ''
          );
          CREATE TABLE IF NOT EXISTS recipe (
              id INTEGER PRIMARY KEY,
@@ -68,7 +99,17 @@ pub fn init(c: &Connection) -> Result<()> {
              unit TEXT NOT NULL,
              position INTEGER NOT NULL
          );",
-    )
+    )?;
+    // Databases from before allergens existed keep their old table (CREATE IF NOT EXISTS), so add the column.
+    let has_column: i64 = c.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('ingredient') WHERE name = 'allergens'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_column == 0 {
+        c.execute("ALTER TABLE ingredient ADD COLUMN allergens TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    Ok(())
 }
 
 pub fn is_constraint(e: &rusqlite::Error) -> bool {
@@ -89,12 +130,13 @@ fn ingredient_row(r: &Row) -> Result<Ingredient> {
         protein: r.get(3)?,
         fat: r.get(4)?,
         carbs: r.get(5)?,
+        allergens: known_allergens(r.get::<_, String>(6)?.split(',')),
     })
 }
 
 pub fn ingredients(c: &Connection, q: &str) -> Result<Vec<Ingredient>> {
     c.prepare(
-        "SELECT id, name, kcal, protein, fat, carbs FROM ingredient
+        "SELECT id, name, kcal, protein, fat, carbs, allergens FROM ingredient
          WHERE name LIKE ?1 ESCAPE '\\' ORDER BY name COLLATE NOCASE",
     )?
     .query_map([like(q)], ingredient_row)?
@@ -103,7 +145,7 @@ pub fn ingredients(c: &Connection, q: &str) -> Result<Vec<Ingredient>> {
 
 pub fn ingredient(c: &Connection, id: i64) -> Result<Option<Ingredient>> {
     c.query_row(
-        "SELECT id, name, kcal, protein, fat, carbs FROM ingredient WHERE id = ?1",
+        "SELECT id, name, kcal, protein, fat, carbs, allergens FROM ingredient WHERE id = ?1",
         [id],
         ingredient_row,
     )
@@ -115,15 +157,15 @@ pub fn save_ingredient(c: &Connection, id: Option<i64>, i: &Ingredient) -> Resul
     match id {
         Some(id) => {
             c.execute(
-                "UPDATE ingredient SET name = ?1, kcal = ?2, protein = ?3, fat = ?4, carbs = ?5 WHERE id = ?6",
-                params![i.name, i.kcal, i.protein, i.fat, i.carbs, id],
+                "UPDATE ingredient SET name = ?1, kcal = ?2, protein = ?3, fat = ?4, carbs = ?5, allergens = ?6 WHERE id = ?7",
+                params![i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens.join(","), id],
             )?;
             Ok(id)
         }
         None => {
             c.execute(
-                "INSERT INTO ingredient (name, kcal, protein, fat, carbs) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![i.name, i.kcal, i.protein, i.fat, i.carbs],
+                "INSERT INTO ingredient (name, kcal, protein, fat, carbs, allergens) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens.join(",")],
             )?;
             Ok(c.last_insert_rowid())
         }
@@ -180,12 +222,12 @@ pub fn recipe(c: &Connection, id: i64) -> Result<Option<Recipe>> {
 
 pub fn items(c: &Connection, recipe_id: i64) -> Result<Vec<Item>> {
     c.prepare(
-        "SELECT i.id, i.name, i.kcal, i.protein, i.fat, i.carbs, ri.quantity, ri.unit
+        "SELECT i.id, i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens, ri.quantity, ri.unit
          FROM recipe_ingredient ri JOIN ingredient i ON i.id = ri.ingredient_id
          WHERE ri.recipe_id = ?1 ORDER BY ri.position",
     )?
     .query_map([recipe_id], |r| {
-        Ok(Item { ingredient: ingredient_row(r)?, quantity: r.get(6)?, unit: r.get(7)? })
+        Ok(Item { ingredient: ingredient_row(r)?, quantity: r.get(7)?, unit: r.get(8)? })
     })?
     .collect()
 }
@@ -262,7 +304,7 @@ mod tests {
     }
 
     fn flour() -> Ingredient {
-        Ingredient { id: 0, name: "Flour".into(), kcal: 364.0, protein: 10.0, fat: 1.0, carbs: 76.0 }
+        Ingredient { id: 0, name: "Flour".into(), kcal: 364.0, protein: 10.0, fat: 1.0, carbs: 76.0, allergens: vec!["gluten"] }
     }
 
     fn cake(ingredient_id: i64) -> RecipeInput {
@@ -331,5 +373,51 @@ mod tests {
         assert_eq!(lines, 0);
         assert!(delete_ingredient(&c, flour_id).unwrap().is_empty());
         assert!(ingredient(&c, flour_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn allergen_keys_are_validated_and_ordered() {
+        assert_eq!(known_allergens(["milk", "bogus", "gluten", "milk", "", "Gluten"]), ["gluten", "milk"]);
+        assert!(known_allergens([]).is_empty());
+        assert_eq!(known_allergens(ALLERGENS.iter().rev().map(|(k, _)| *k)).len(), 14);
+        // Unknown keys in the database are dropped on read.
+        let c = mem();
+        c.execute("INSERT INTO ingredient (name, allergens) VALUES ('X', 'milk,bogus,eggs')", []).unwrap();
+        assert_eq!(ingredients(&c, "X").unwrap()[0].allergens, ["eggs", "milk"]);
+    }
+
+    #[test]
+    fn allergens_round_trip_and_recipe_union() {
+        let c = mem();
+        let flour_id = save_ingredient(&c, None, &flour()).unwrap();
+        let milk = Ingredient { name: "Milk".into(), allergens: vec!["eggs", "milk"], ..flour() };
+        let milk_id = save_ingredient(&c, None, &milk).unwrap();
+        assert_eq!(ingredient(&c, milk_id).unwrap().unwrap().allergens, ["eggs", "milk"]);
+        save_ingredient(&c, Some(milk_id), &Ingredient { allergens: vec![], ..milk.clone() }).unwrap();
+        assert!(ingredient(&c, milk_id).unwrap().unwrap().allergens.is_empty());
+        save_ingredient(&c, Some(milk_id), &milk).unwrap();
+
+        let both = RecipeInput { items: vec![(flour_id, 1.0, "g".into()), (milk_id, 1.0, "g".into())], ..cake(flour_id) };
+        let id = save_recipe(&c, None, &both).unwrap();
+        assert_eq!(recipe_allergens(&items(&c, id).unwrap()), ["gluten", "eggs", "milk"]);
+        assert!(recipe_allergens(&[]).is_empty());
+    }
+
+    #[test]
+    fn old_database_gets_allergens_column() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE ingredient (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kcal REAL NOT NULL DEFAULT 0,
+                 protein REAL NOT NULL DEFAULT 0, fat REAL NOT NULL DEFAULT 0, carbs REAL NOT NULL DEFAULT 0);
+             INSERT INTO ingredient (name, kcal) VALUES ('Old rice', 130);",
+        )
+        .unwrap();
+        init(&c).unwrap();
+        init(&c).unwrap(); // running it again must not fail
+        let old = ingredients(&c, "").unwrap();
+        assert_eq!((old[0].name.as_str(), old[0].kcal), ("Old rice", 130.0));
+        assert!(old[0].allergens.is_empty());
+        save_ingredient(&c, Some(old[0].id), &Ingredient { name: "Old rice".into(), allergens: vec!["fish"], ..flour() }).unwrap();
+        assert_eq!(ingredient(&c, old[0].id).unwrap().unwrap().allergens, ["fish"]);
     }
 }

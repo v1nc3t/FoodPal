@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use db::{Ingredient, RecipeInput};
+use db::{Ingredient, Recipe, RecipeInput};
 use maud::Html;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -20,6 +20,7 @@ use views::{IngredientForm, RecipeForm, RowForm};
 struct AppState {
     db: Arc<Mutex<Connection>>,
     http: reqwest::Client,
+    usda_key: Arc<str>,
 }
 
 impl AppState {
@@ -71,6 +72,7 @@ fn app(state: AppState) -> Router {
         .route("/ingredients/{id}/edit", get(edit_ingredient))
         .route("/ingredients/{id}/delete", post(delete_ingredient))
         .route("/api/lookup", get(lookup))
+        .route("/api/barcode/{code}", get(barcode))
         .fallback(|| async { AppError::NotFound })
         .with_state(state)
 }
@@ -79,7 +81,9 @@ fn app(state: AppState) -> Router {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::var("FOODPAL_DB").unwrap_or_else(|_| "foodpal.db".into());
     let addr = std::env::var("FOODPAL_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let state = AppState { db: Arc::new(Mutex::new(db::open(&path)?)), http: nutrition::client()? };
+    // DEMO_KEY works without signing up but is heavily rate-limited.
+    let usda_key = std::env::var("FOODPAL_USDA_KEY").unwrap_or_else(|_| "DEMO_KEY".into());
+    let state = AppState { db: Arc::new(Mutex::new(db::open(&path)?)), http: nutrition::client()?, usda_key: usda_key.into() };
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("FoodPal listening on http://{addr} (database: {path})");
     axum::serve(listener, app(state)).await?;
@@ -102,14 +106,26 @@ fn redirect(to: &str) -> Res {
 
 // ---------- recipes ----------
 
-async fn index(State(s): State<AppState>, Query(f): Query<Search>) -> Res<Html> {
-    let c = s.db();
+/// Recipes matching the search, with kcal per serving and allergens; those containing any `free_of` allergen are left out.
+fn recipe_cards(c: &Connection, q: &str, free_of: &[&str]) -> rusqlite::Result<Vec<(Recipe, f64, Vec<&'static str>)>> {
     let mut rows = Vec::new();
-    for r in db::recipes(&c, &f.q)? {
-        let kcal = nutrition::totals(&db::items(&c, r.id)?).kcal / r.servings as f64;
-        rows.push((r, kcal));
+    for r in db::recipes(c, q)? {
+        let items = db::items(c, r.id)?;
+        let allergens = db::recipe_allergens(&items);
+        if allergens.iter().any(|a| free_of.contains(a)) {
+            continue;
+        }
+        let kcal = nutrition::totals(&items).kcal / r.servings as f64;
+        rows.push((r, kcal, allergens));
     }
-    Ok(views::index(&rows, &f.q))
+    Ok(rows)
+}
+
+async fn index(State(s): State<AppState>, Query(params): Query<Vec<(String, String)>>) -> Res<Html> {
+    // `free_of` repeats once per ticked allergen, which a struct cannot take, so read the raw pairs.
+    let q = params.iter().find(|(k, _)| k == "q").map_or("", |(_, v)| v.as_str());
+    let free_of = db::known_allergens(params.iter().filter(|(k, _)| k == "free_of").map(|(_, v)| v.as_str()));
+    Ok(views::index(&recipe_cards(&s.db(), q, &free_of)?, q, &free_of))
 }
 
 #[derive(Deserialize)]
@@ -127,7 +143,7 @@ async fn show_recipe(State(s): State<AppState>, Path(id): Path<i64>, Query(sc): 
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|n| *n >= 1)
         .unwrap_or(r.servings);
-    Ok(views::recipe(&r, &items, n))
+    Ok(views::recipe(&r, &items, n, &db::recipe_allergens(&items)))
 }
 
 async fn new_recipe(State(s): State<AppState>) -> Res<Html> {
@@ -265,12 +281,29 @@ async fn edit_ingredient(State(s): State<AppState>, Path(id): Path<i64>) -> Res<
     Ok(views::ingredient_form(&format!("/ingredients/{id}"), "Edit ingredient", &(&i).into(), None))
 }
 
-async fn create_ingredient(State(s): State<AppState>, Form(form): Form<IngredientForm>) -> Res {
-    save_ingredient(&s, None, form)
+async fn create_ingredient(State(s): State<AppState>, Form(fields): Form<Vec<(String, String)>>) -> Res {
+    save_ingredient(&s, None, parse_ingredient_form(fields))
 }
 
-async fn update_ingredient(State(s): State<AppState>, Path(id): Path<i64>, Form(form): Form<IngredientForm>) -> Res {
-    save_ingredient(&s, Some(id), form)
+async fn update_ingredient(State(s): State<AppState>, Path(id): Path<i64>, Form(fields): Form<Vec<(String, String)>>) -> Res {
+    save_ingredient(&s, Some(id), parse_ingredient_form(fields))
+}
+
+/// `allergens` repeats once per ticked checkbox; unknown keys are dropped.
+fn parse_ingredient_form(fields: Vec<(String, String)>) -> IngredientForm {
+    let mut f = IngredientForm::default();
+    for (k, v) in &fields {
+        match k.as_str() {
+            "name" => f.name = v.clone(),
+            "kcal" => f.kcal = v.clone(),
+            "protein" => f.protein = v.clone(),
+            "fat" => f.fat = v.clone(),
+            "carbs" => f.carbs = v.clone(),
+            _ => {}
+        }
+    }
+    f.allergens = db::known_allergens(fields.iter().filter(|(k, _)| k == "allergens").map(|(_, v)| v.as_str()));
+    f
 }
 
 fn save_ingredient(s: &AppState, id: Option<i64>, form: IngredientForm) -> Res {
@@ -305,6 +338,7 @@ fn validate_ingredient(f: &IngredientForm) -> Result<Ingredient, String> {
         protein: number(&f.protein, "Protein")?,
         fat: number(&f.fat, "Fat")?,
         carbs: number(&f.carbs, "Carbs")?,
+        allergens: f.allergens.clone(),
     })
 }
 
@@ -320,18 +354,41 @@ async fn delete_ingredient(State(s): State<AppState>, Path(id): Path<i64>) -> Re
     Ok((StatusCode::CONFLICT, page).into_response())
 }
 
-// ---------- Open Food Facts lookup ----------
+// ---------- lookups ----------
 
+/// USDA FoodData Central name search. 429 tells the page that the key's rate limit is used up.
 async fn lookup(State(s): State<AppState>, Query(f): Query<Search>) -> Response {
     let q = f.q.trim();
     if q.is_empty() {
         return Json(serde_json::json!([])).into_response();
     }
-    match nutrition::lookup(&s.http, q).await {
+    match nutrition::lookup(&s.http, &s.usda_key, q).await {
         Ok(hits) => Json(hits).into_response(),
         Err(e) => {
-            eprintln!("lookup failed: {e}");
-            (StatusCode::BAD_GATEWAY, Json(serde_json::json!([]))).into_response()
+            let status = if e.status() == Some(StatusCode::TOO_MANY_REQUESTS) { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY };
+            // without_url: the request URL contains the API key.
+            eprintln!("lookup failed: {}", e.without_url());
+            (status, Json(serde_json::json!([]))).into_response()
+        }
+    }
+}
+
+fn valid_barcode(code: &str) -> bool {
+    (8..=14).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Open Food Facts barcode lookup: 400 for a malformed code, 404 if OFF does not know it.
+async fn barcode(State(s): State<AppState>, Path(code): Path<String>) -> Response {
+    let fail = |status, msg| (status, Json(serde_json::json!({ "error": msg }))).into_response();
+    if !valid_barcode(&code) {
+        return fail(StatusCode::BAD_REQUEST, "Barcode must be 8 to 14 digits");
+    }
+    match nutrition::barcode(&s.http, &code).await {
+        Ok(Some(hit)) => Json(hit).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "No product found"),
+        Err(e) => {
+            eprintln!("barcode lookup failed: {}", e.without_url());
+            fail(StatusCode::BAD_GATEWAY, "Lookup failed")
         }
     }
 }
@@ -373,6 +430,71 @@ mod tests {
             let fields: Vec<_> = ok.iter().map(|&(k, v)| if k == key { (k, bad) } else { (k, v) }).collect();
             assert!(validate_recipe(&parse_recipe_form(pairs(&fields))).is_err(), "{key}={bad}");
         }
+    }
+
+    #[test]
+    fn ingredient_form_allergens() {
+        let f = parse_ingredient_form(pairs(&[
+            ("name", " Milk "),
+            ("kcal", "64"),
+            ("protein", "3"),
+            ("fat", "3.5"),
+            ("carbs", "5"),
+            ("allergens", "milk"),
+            ("allergens", "bogus"),
+            ("allergens", "eggs"),
+            ("allergens", "milk"),
+            ("unknown", "x"),
+        ]));
+        let i = validate_ingredient(&f).unwrap();
+        assert_eq!((i.name.as_str(), i.kcal, i.allergens), ("Milk", 64.0, vec!["eggs", "milk"]));
+        assert!(validate_ingredient(&parse_ingredient_form(pairs(&[("name", "x"), ("kcal", "1"), ("protein", "1"), ("fat", "1"), ("carbs", "1")]))).unwrap().allergens.is_empty());
+    }
+
+    #[test]
+    fn barcode_validation() {
+        for ok in ["12345678", "3017624010701", "12345678901234"] {
+            assert!(valid_barcode(ok), "{ok}");
+        }
+        for bad in ["", "1234567", "123456789012345", "3017624a10701", "3017 6240107", "-3017624010701", "\u{663}\u{664}\u{665}\u{666}"] {
+            assert!(!valid_barcode(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn allergen_union_and_filtering() {
+        let c = Connection::open_in_memory().unwrap();
+        db::init(&c).unwrap();
+        let ing = |name: &str, allergens: Vec<&'static str>| {
+            let i = Ingredient { id: 0, name: name.into(), kcal: 100.0, protein: 0.0, fat: 0.0, carbs: 0.0, allergens };
+            db::save_ingredient(&c, None, &i).unwrap()
+        };
+        let (flour, milk, egg, apple) = (ing("Flour", vec!["gluten"]), ing("Milk", vec!["milk"]), ing("Egg", vec!["eggs", "milk"]), ing("Apple", vec![]));
+        let recipe = |title: &str, ids: &[i64]| {
+            let items = ids.iter().map(|id| (*id, 100.0, "g".to_string())).collect();
+            db::save_recipe(&c, None, &RecipeInput { title: title.into(), servings: 2, steps: String::new(), items }).unwrap();
+        };
+        recipe("Pancakes", &[flour, milk, egg]);
+        recipe("Custard", &[milk, egg]);
+        recipe("Salad", &[apple]);
+        recipe("Empty", &[]);
+
+        let titles = |q: &str, free_of: &[&str]| -> Vec<String> {
+            recipe_cards(&c, q, free_of).unwrap().into_iter().map(|(r, _, _)| r.title).collect()
+        };
+        assert_eq!(titles("", &[]), ["Custard", "Empty", "Pancakes", "Salad"]);
+        assert_eq!(titles("", &["milk"]), ["Empty", "Salad"]);
+        assert_eq!(titles("", &["gluten"]), ["Custard", "Empty", "Salad"]);
+        assert_eq!(titles("", &["gluten", "eggs"]), ["Empty", "Salad"]);
+        assert_eq!(titles("", &["fish"]), ["Custard", "Empty", "Pancakes", "Salad"]);
+        assert_eq!(titles("cake", &["fish"]), ["Pancakes"]);
+        assert!(titles("cake", &["milk"]).is_empty());
+
+        let cards = recipe_cards(&c, "", &[]).unwrap();
+        assert_eq!(cards[0].2, ["eggs", "milk"]); // Custard: union without duplicates
+        assert_eq!(cards[2].2, ["gluten", "eggs", "milk"]); // Pancakes, in allergen list order
+        assert!(cards[3].2.is_empty());
+        assert_eq!(cards[2].1, 150.0); // 3 x 100 g at 100 kcal/100 g for 2 servings
     }
 
     #[test]
