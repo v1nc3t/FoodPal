@@ -1,0 +1,605 @@
+/* FoodPal: progressive enhancement. Every page works without this file; it adds the drawer, the confirm dialog,
+   live appearance settings, the ingredient combobox, live filtering and the nutrition finder.
+   User data is only ever written with textContent / attributes, never innerHTML. */
+(() => {
+  'use strict';
+  const root = document.documentElement;
+  root.classList.add('js');
+
+  const $ = (sel, el = document) => el.querySelector(sel);
+  const $$ = (sel, el = document) => Array.from(el.querySelectorAll(sel));
+  const SVG = 'http://www.w3.org/2000/svg';
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+  const svg = (name, cls = '') => {
+    const s = document.createElementNS(SVG, 'svg');
+    s.setAttribute('class', ('i ' + cls).trim());
+    s.setAttribute('aria-hidden', 'true');
+    s.setAttribute('focusable', 'false');
+    const u = document.createElementNS(SVG, 'use');
+    u.setAttribute('href', '#i-' + name);
+    s.append(u);
+    return s;
+  };
+  const num = (n) => { const s = el('span', 'num', String(n)); return s; };
+
+  // ---------- appearance (theme toggle in the sidebar, settings form) ----------
+  const THEMES = ['system', 'light', 'dark'];
+  const THEME_ICON = { system: 'monitor', light: 'sun', dark: 'moon' };
+  const THEME_NAME = { system: 'System', light: 'Light', dark: 'Dark' };
+
+  const saveAppearance = (data, fallback) => {
+    fetch('/settings/appearance', { method: 'POST', body: new URLSearchParams(data), redirect: 'manual' })
+      .catch(() => { if (fallback) fallback(); });
+  };
+
+  const applyAppearance = (name, value) => {
+    if (name === 'theme') root.dataset.theme = value;
+    else if (name === 'text_size') root.dataset.size = value;
+    else if (name === 'density') root.dataset.density = value;
+    else if (name === 'reduce_motion') root.dataset.motion = value === '1' ? 'reduce' : 'auto';
+    if (name === 'theme') syncThemeButton();
+  };
+
+  const syncThemeButton = () => {
+    const form = $('form[data-theme-toggle]');
+    if (!form) return;
+    const cur = root.dataset.theme || 'system';
+    const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
+    $('input[name=theme]', form).value = next;
+    const label = `Theme: ${THEME_NAME[cur]}. Switch to ${THEME_NAME[next]}.`;
+    const btn = $('button', form);
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+    $('use', btn).setAttribute('href', '#i-' + THEME_ICON[cur]);
+  };
+
+  const initTheme = () => {
+    const form = $('form[data-theme-toggle]');
+    if (!form) return;
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const next = $('input[name=theme]', form).value;
+      applyAppearance('theme', next);
+      const radio = $(`form[data-appearance] input[name=theme][value=${next}]`);
+      if (radio) radio.checked = true;
+      saveAppearance({ theme: next }, () => form.submit());
+    });
+  };
+
+  const initAppearanceForm = () => {
+    const form = $('form[data-appearance]');
+    if (!form) return;
+    form.addEventListener('change', (e) => {
+      const t = e.target;
+      if (!t.name) return;
+      const value = t.type === 'checkbox' ? (t.checked ? '1' : '0') : t.value;
+      applyAppearance(t.name, value);
+      saveAppearance({ [t.name]: value });
+    });
+    form.addEventListener('submit', (e) => e.preventDefault());
+  };
+
+  // ---------- mobile drawer ----------
+  const initDrawer = () => {
+    const sidebar = $('#sidebar'), btn = $('.menu-btn'), backdrop = $('.backdrop'), closeBtn = $('.drawer-close');
+    if (!sidebar || !btn || !backdrop) return;
+    const mq = matchMedia('(max-width: 899px)');
+    const inertWhenOpen = [$('.main-col'), $('.mbar')];
+    let isOpen = false;
+
+    const setOpen = (open) => {
+      if (open === isOpen) return;
+      isOpen = open;
+      sidebar.classList.toggle('open', open);
+      backdrop.hidden = !open;
+      btn.setAttribute('aria-expanded', String(open));
+      inertWhenOpen.forEach((e) => { if (e) e.inert = open; });
+      if (open) {
+        sidebar.setAttribute('role', 'dialog');
+        sidebar.setAttribute('aria-modal', 'true');
+        sidebar.setAttribute('aria-label', 'Menu');
+        (closeBtn || $('a', sidebar)).focus();
+      } else {
+        sidebar.removeAttribute('role');
+        sidebar.removeAttribute('aria-modal');
+        sidebar.removeAttribute('aria-label');
+        if (mq.matches) btn.focus();
+      }
+    };
+
+    btn.addEventListener('click', () => setOpen(!isOpen));
+    if (closeBtn) closeBtn.addEventListener('click', () => setOpen(false));
+    backdrop.addEventListener('click', () => setOpen(false));
+    document.addEventListener('keydown', (e) => {
+      if (!isOpen) return;
+      if (e.key === 'Escape') { e.preventDefault(); setOpen(false); return; }
+      if (e.key !== 'Tab') return;
+      const items = $$('a[href], button:not([disabled]), input:not([hidden])', sidebar).filter((x) => x.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    });
+    mq.addEventListener('change', () => { if (!mq.matches) setOpen(false); });
+  };
+
+  // ---------- styled confirm dialog ----------
+  const ask = (message, confirmLabel) => new Promise((resolve) => {
+    if (typeof HTMLDialogElement === 'undefined') { resolve(window.confirm(message)); return; }
+    // "Delete “X”? This cannot be undone." -> title and detail. The last "? " splits them, so a "?" in a name is safe.
+    const cut = message.lastIndexOf('? ');
+    const title = cut > 0 ? message.slice(0, cut + 1) : message;
+    const detail = cut > 0 ? message.slice(cut + 2) : '';
+    const dlg = el('dialog', 'dlg');
+    dlg.setAttribute('aria-labelledby', 'dlg-title');
+    const body = el('div', 'dlg-body');
+    const h = el('h2', '', title);
+    h.id = 'dlg-title';
+    body.append(h);
+    if (detail) { const p = el('p', '', detail); p.id = 'dlg-detail'; body.append(p); dlg.setAttribute('aria-describedby', 'dlg-detail'); }
+    const actions = el('div', 'dlg-actions');
+    const cancel = el('button', 'btn', 'Cancel');
+    cancel.type = 'button';
+    const ok = el('button', 'btn danger-solid', confirmLabel);
+    ok.type = 'button';
+    actions.append(cancel, ok);
+    dlg.append(body, actions);
+    document.body.append(dlg);
+    let answer = false;
+    cancel.addEventListener('click', () => dlg.close());
+    ok.addEventListener('click', () => { answer = true; dlg.close(); });
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener('close', () => { dlg.remove(); resolve(answer); });
+    dlg.showModal();
+    cancel.focus();
+  });
+
+  const initConfirm = () => {
+    document.addEventListener('submit', (e) => {
+      const form = e.target;
+      if (!(form instanceof HTMLFormElement) || !form.dataset.confirm || form.dataset.confirmed) return;
+      e.preventDefault();
+      const submitter = e.submitter;
+      ask(form.dataset.confirm, form.dataset.confirmLabel || 'Delete').then((yes) => {
+        if (!yes) { if (submitter) submitter.focus(); return; }
+        form.dataset.confirmed = '1';
+        form.requestSubmit(submitter || undefined);
+      });
+    });
+  };
+
+  // ---------- popovers (details.menu) ----------
+  const initMenus = () => {
+    const menus = () => $$('details.menu[open]');
+    document.addEventListener('click', (e) => { menus().forEach((d) => { if (!d.contains(e.target)) d.open = false; }); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      const open = menus();
+      if (!open.length) return;
+      open.forEach((d) => { d.open = false; });
+      const s = $('summary', open[0]);
+      if (s) s.focus();
+    });
+    $$('details.menu.rename, details.menu.move-menu').forEach((d) => {
+      d.addEventListener('toggle', () => { if (d.open) { const f = $('input, select', d); if (f) { f.focus(); if (f.select) f.select(); } } });
+    });
+    $$('details.menu').forEach((d) => {
+      d.addEventListener('focusout', (e) => { if (e.relatedTarget && !d.contains(e.relatedTarget)) d.open = false; });
+    });
+  };
+
+  // ---------- sidebar: inline "New folder" ----------
+  const initNewFolder = () => {
+    const link = $('[data-new-folder]'), form = $('.side-newform');
+    if (!link || !form) return;
+    const input = $('input', form);
+    const show = (on) => { form.hidden = !on; link.hidden = on; if (on) input.focus(); else link.focus(); };
+    link.addEventListener('click', (e) => { e.preventDefault(); show(true); });
+    form.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); input.value = ''; show(false); } });
+    form.addEventListener('focusout', (e) => {
+      if (!form.contains(e.relatedTarget) && !input.value.trim()) { form.hidden = true; link.hidden = false; }
+    });
+  };
+
+  // ---------- "/" focuses the search box ----------
+  const initSlash = () => {
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      const input = $('.toolbar .search input');
+      if (input) { e.preventDefault(); input.focus(); input.select(); }
+    });
+  };
+
+  // ---------- recipe view: servings change submits at once ----------
+  const initStepper = () => {
+    const input = $('form.scale input[name=servings]');
+    if (!input) return;
+    input.addEventListener('change', () => { if (input.value && Number(input.value) >= 1) input.form.requestSubmit(); });
+  };
+
+  // ---------- ingredients list: live filter ----------
+  const initIngredientFilter = () => {
+    const form = $('form[data-live-filter]'), list = $('#ing-list');
+    if (!form || !list) return;
+    const input = $('input[type=search]', form);
+    const items = $$('li', list), total = items.length;
+    const wrap = $('.ing-wrap'), none = $('#no-match'), noneQ = $('#no-match-q'), count = $('#ing-count');
+    const apply = () => {
+      const raw = input.value.trim(), q = raw.toLowerCase();
+      let shown = 0;
+      for (const li of items) {
+        const hit = !q || li.dataset.name.includes(q);
+        li.hidden = !hit;
+        if (hit) shown++;
+      }
+      wrap.hidden = shown === 0;
+      none.hidden = shown !== 0;
+      noneQ.textContent = raw;
+      const label = total === 1 ? ' ingredient' : ' ingredients';
+      count.replaceChildren(...(q ? [num(shown), ' of ', num(total), label] : [num(total), label]));
+      history.replaceState(null, '', q ? '?q=' + encodeURIComponent(raw) : location.pathname);
+    };
+    input.addEventListener('input', apply);
+    form.addEventListener('submit', (e) => { e.preventDefault(); apply(); });
+    if (input.value) apply();
+  };
+
+  // ---------- recipe form: ingredient rows and the combobox ----------
+  const initRecipeForm = () => {
+    const rows = $('#rows'), tpl = $('#row-tpl'), dataEl = $('#ingredients-data');
+    if (!rows || !tpl) return;
+    let data = { ingredients: [], allergens: [] };
+    try { data = JSON.parse(dataEl.textContent); } catch (e) { /* keep the plain selects */ }
+    const canCombo = data.ingredients.length > 0 || data.allergens.length > 0;
+    const abbr = Object.fromEntries(data.allergens.map((a) => [a[0], a[2]]));
+    const allergenName = Object.fromEntries(data.allergens.map((a) => [a[0], a[1]]));
+    let seq = 0;
+    let pendingCreate = null; // { choose, name } while the "new ingredient" tab is open
+
+    const enhance = (row) => {
+      const wrap = $('[data-combo]', row);
+      if (!wrap || wrap.dataset.ready || !canCombo) return;
+      wrap.dataset.ready = '1';
+      const sel = $('select', wrap), selWrap = $('.select', wrap);
+      const id = 'combo-' + (++seq);
+      const input = el('input', 'combo-input');
+      input.type = 'text';
+      input.setAttribute('role', 'combobox');
+      input.setAttribute('aria-autocomplete', 'list');
+      input.setAttribute('aria-expanded', 'false');
+      input.setAttribute('aria-controls', id + '-list');
+      input.setAttribute('aria-label', 'Ingredient');
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.placeholder = 'Search ingredients';
+      const list = el('ul', 'combo-list');
+      list.id = id + '-list';
+      list.setAttribute('role', 'listbox');
+      list.setAttribute('aria-label', 'Ingredients');
+      list.hidden = true;
+      const live = el('span', 'sr');
+      live.setAttribute('role', 'status');
+      wrap.append(input, svg('chevron-down'), list, live);
+      selWrap.hidden = true;
+      sel.tabIndex = -1;
+
+      let opts = [], matches = [], active = -1, typed = false;
+      const currentName = () => (sel.value && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '');
+      input.value = currentName();
+
+      const setValue = (ing) => {
+        const v = ing ? String(ing.id) : '';
+        if (ing && !Array.from(sel.options).some((o) => o.value === v)) sel.add(new Option(ing.name, v));
+        if (sel.value !== v) { sel.value = v; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+      };
+      const setActive = (i, scroll = true) => {
+        if (opts[active]) opts[active].setAttribute('aria-selected', 'false');
+        active = i;
+        if (i >= 0 && opts[i]) {
+          opts[i].setAttribute('aria-selected', 'true');
+          input.setAttribute('aria-activedescendant', opts[i].id);
+          if (scroll) opts[i].scrollIntoView({ block: 'nearest' });
+        } else input.removeAttribute('aria-activedescendant');
+      };
+      const close = () => {
+        list.hidden = true;
+        input.setAttribute('aria-expanded', 'false');
+        setActive(-1);
+      };
+      const openList = () => {
+        list.hidden = false;
+        input.setAttribute('aria-expanded', 'true');
+        // Flip upward when there is no room below (the status bar sits at the bottom).
+        list.classList.remove('up');
+        const r = list.getBoundingClientRect(), w = wrap.getBoundingClientRect();
+        if (r.bottom > innerHeight - 36 && w.top > r.height + 70) list.classList.add('up');
+      };
+      const highlight = (parent, name, q) => {
+        const i = q ? name.toLowerCase().indexOf(q.toLowerCase()) : -1;
+        if (i < 0 || name.toLowerCase().length !== name.length) { parent.textContent = name; return; }
+        const m = el('mark', '', name.slice(i, i + q.length));
+        parent.append(name.slice(0, i), m, name.slice(i + q.length));
+      };
+      const render = (q) => {
+        const needle = q.trim().toLowerCase();
+        matches = data.ingredients.filter((g) => !needle || g.name.toLowerCase().includes(needle));
+        // Names starting with the text come first.
+        if (needle) matches.sort((a, b) => (b.name.toLowerCase().startsWith(needle) - a.name.toLowerCase().startsWith(needle)));
+        matches = matches.slice(0, 60);
+        opts = matches.map((g, n) => {
+          const li = el('li', 'combo-opt');
+          li.id = `${id}-o${n}`;
+          li.setAttribute('role', 'option');
+          li.setAttribute('aria-selected', 'false');
+          const name = el('span', 'o-name');
+          highlight(name, g.name, q.trim());
+          li.append(name, el('span', 'o-kcal', `${Math.round(g.kcal)} kcal`));
+          if (g.allergens.length) {
+            const chips = el('span', 'chips');
+            chips.title = g.allergens.map((a) => allergenName[a] || a).join(', ');
+            g.allergens.slice(0, 3).forEach((a) => chips.append(el('span', 'chip', abbr[a] || a)));
+            if (g.allergens.length > 3) chips.append(el('span', 'chip more', '+' + (g.allergens.length - 3)));
+            li.append(chips);
+          }
+          li.addEventListener('click', () => choose(g, true));
+          li.addEventListener('mousemove', () => { if (active !== n) setActive(n, false); });
+          return li;
+        });
+        const exact = data.ingredients.some((g) => g.name.toLowerCase() === needle);
+        if (needle && !exact) {
+          const li = el('li', 'combo-opt create');
+          li.id = `${id}-create`;
+          li.setAttribute('role', 'option');
+          li.setAttribute('aria-selected', 'false');
+          li.append(svg('plus'), el('span', 'o-name', `Create “${q.trim()}”…`));
+          li.addEventListener('click', () => createNew(q.trim()));
+          li.addEventListener('mousemove', () => { const n = opts.indexOf(li); if (active !== n) setActive(n, false); });
+          opts.push(li);
+        }
+        if (!opts.length) {
+          const li = el('li', 'combo-opt none', 'No ingredients yet');
+          opts = [];
+          list.replaceChildren(li);
+        } else list.replaceChildren(...opts);
+        active = -1;
+        live.textContent = matches.length ? `${matches.length} ${matches.length === 1 ? 'ingredient' : 'ingredients'}` : 'No ingredient matches';
+      };
+      const choose = (g, focusNext) => {
+        setValue(g);
+        input.value = g.name;
+        typed = false;
+        close();
+        if (focusNext) { const qty = $('input[name=quantity]', row); if (qty) qty.focus(); }
+      };
+      const createNew = (name) => {
+        window.open('/ingredients/new?name=' + encodeURIComponent(name), '_blank', 'noopener');
+        pendingCreate = { choose: (g) => choose(g, false), name: name.toLowerCase() };
+        live.textContent = 'Opened a new tab to create the ingredient. Come back here when you are done.';
+        close();
+      };
+      const reconcile = () => {
+        const t = input.value.trim().toLowerCase();
+        if (!t) { setValue(null); input.value = ''; return; }
+        const exact = data.ingredients.find((g) => g.name.toLowerCase() === t);
+        if (exact) { setValue(exact); input.value = exact.name; } else input.value = currentName();
+        typed = false;
+      };
+      const show = (q) => {
+        render(q);
+        openList();
+        const first = typed && matches.length ? 0 : sel.value ? matches.findIndex((g) => String(g.id) === sel.value) : (matches.length ? 0 : -1);
+        if (first >= 0) setActive(first);
+      };
+
+      input.addEventListener('input', () => { typed = true; show(input.value); });
+      input.addEventListener('click', () => { if (list.hidden) show(typed ? input.value : ''); });
+      input.addEventListener('focus', () => input.select());
+      input.addEventListener('keydown', (e) => {
+        const n = opts.length;
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (list.hidden) show(typed ? input.value : '');
+          else if (n) setActive((active + 1) % n);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (list.hidden) show(typed ? input.value : '');
+          else if (n) setActive(active <= 0 ? n - 1 : active - 1);
+        } else if (e.key === 'Enter') {
+          e.preventDefault(); // never submit the recipe from here
+          if (!list.hidden && active >= 0) opts[active].click();
+        } else if (e.key === 'Escape') {
+          if (!list.hidden) { e.preventDefault(); e.stopPropagation(); close(); input.value = typed ? input.value : currentName(); }
+        } else if (e.key === 'Tab') {
+          if (!list.hidden && active >= 0 && matches[active]) choose(matches[active], false);
+        }
+      });
+      input.addEventListener('blur', () => { close(); reconcile(); });
+      list.addEventListener('mousedown', (e) => e.preventDefault()); // keep focus in the input
+
+      row._combo = { input, choose: (g) => choose(g, false), matchName: (n) => data.ingredients.find((g) => g.name.toLowerCase() === n) };
+    };
+
+    $$('.ing-row', rows).forEach(enhance);
+
+    $('#add').addEventListener('click', () => {
+      rows.append(tpl.content.cloneNode(true));
+      const row = rows.lastElementChild;
+      enhance(row);
+      const f = $('.combo-input', row) || $('select', row);
+      if (f) f.focus();
+    });
+    rows.addEventListener('click', (e) => {
+      const btn = e.target.closest('.remove');
+      if (!btn) return;
+      const row = btn.closest('.ing-row');
+      const next = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      const f = next ? ($('.combo-input', next) || $('select', next)) : $('#add');
+      if (f) f.focus();
+    });
+
+    // After creating an ingredient in the other tab, fetch the list again and pick the new one.
+    window.addEventListener('focus', async () => {
+      if (!pendingCreate) return;
+      const pending = pendingCreate;
+      try {
+        const r = await fetch('/api/ingredients');
+        if (!r.ok) return;
+        data.ingredients = (await r.json()).ingredients;
+        const made = data.ingredients.find((g) => g.name.toLowerCase() === pending.name);
+        if (made) { pending.choose(made); pendingCreate = null; }
+      } catch (e) { /* offline: the list stays as it was */ }
+    });
+  };
+
+  // ---------- ingredient form: find nutrition data ----------
+  const initFinder = () => {
+    const q = $('#finder-q'), go = $('#finder-go'), status = $('#finder-status'), list = $('#finder-list'), note = $('#finder-note'), name = $('#name');
+    if (!q || !go || !list) return;
+    let edited = false, active = -1, hits = [], token = 0;
+    const isBarcode = (s) => /^[0-9]{8,14}$/.test(s);
+    const settingsLink = () => { const a = el('a', '', 'Settings'); a.href = '/settings#nutrition-data'; a.target = '_blank'; a.rel = 'noopener'; return a; };
+
+    // The box follows the name field until the user types in it themselves.
+    q.addEventListener('input', () => { edited = q.value !== ''; });
+    if (name) name.addEventListener('input', () => { if (!edited) q.value = name.value; });
+
+    const setActive = (i) => {
+      const items = $$('.hit', list);
+      if (items[active]) items[active].setAttribute('aria-selected', 'false');
+      active = i;
+      if (i >= 0 && items[i]) {
+        items[i].setAttribute('aria-selected', 'true');
+        q.setAttribute('aria-activedescendant', items[i].id);
+        items[i].scrollIntoView({ block: 'nearest' });
+      } else q.removeAttribute('aria-activedescendant');
+    };
+    const clear = () => {
+      list.replaceChildren();
+      list.hidden = true;
+      list.removeAttribute('aria-busy');
+      q.setAttribute('aria-expanded', 'false');
+      hits = [];
+      setActive(-1);
+    };
+    const say = (...parts) => { status.className = 'finder-status muted'; status.replaceChildren(...parts); };
+    const busy = (text) => {
+      status.className = 'finder-status muted busy';
+      status.textContent = text;
+      list.replaceChildren(...[0, 1, 2].map(() => { const s = el('li', 'hit skel'); s.setAttribute('aria-hidden', 'true'); return s; }));
+      list.hidden = false;
+      list.setAttribute('aria-busy', 'true');
+    };
+
+    const fmt = (v) => String(Math.round(v * 10) / 10);
+    const pick = (h) => {
+      for (const k of ['kcal', 'protein', 'fat', 'carbs']) { const f = $('#' + k); if (f) f.value = fmt(h[k]); }
+      if (h.source === 'Open Food Facts') {
+        if (name && !name.value.trim() && h.name) name.value = h.name;
+        $$('input[name=allergens]').forEach((c) => { c.checked = (h.allergens || []).includes(c.value); });
+      }
+      clear();
+      say();
+      note.replaceChildren(svg('circle-check'), el('span', '', `Filled from ${h.source}${h.name ? ': ' + h.name : ''}`));
+      note.hidden = false;
+      const first = $('#kcal');
+      if (first) first.focus();
+    };
+
+    const show = (found) => {
+      hits = found;
+      list.removeAttribute('aria-busy');
+      list.replaceChildren(...found.map((h, n) => {
+        const li = el('li', 'hit');
+        li.id = `hit-${n}`;
+        li.setAttribute('role', 'option');
+        li.setAttribute('aria-selected', 'false');
+        li.append(
+          el('span', 'h-name', h.name || '(no name)'),
+          el('span', 'h-src', h.source),
+          el('span', 'h-macros', `${Math.round(h.kcal)} kcal · P ${fmt(h.protein)} · F ${fmt(h.fat)} · C ${fmt(h.carbs)}`),
+        );
+        li.addEventListener('mousedown', (e) => e.preventDefault());
+        li.addEventListener('click', () => pick(h));
+        li.addEventListener('mousemove', () => { if (active !== n) setActive(n); });
+        return li;
+      }));
+      list.hidden = !found.length;
+      q.setAttribute('aria-expanded', String(found.length > 0));
+    };
+
+    const search = async () => {
+      const term = q.value.trim();
+      const mine = ++token;
+      note.hidden = true;
+      clear();
+      if (!term) { say('Type a name or a barcode first.'); return; }
+      const barcode = isBarcode(term);
+      busy(barcode ? 'Looking up the barcode on Open Food Facts…' : 'Searching USDA FoodData Central…');
+      try {
+        let found;
+        if (barcode) {
+          const r = await fetch('/api/barcode/' + term);
+          if (mine !== token) return;
+          if (r.status === 404) { clear(); say('No product found for this barcode. Enter the values by hand.'); return; }
+          if (!r.ok) throw new Error(String(r.status));
+          found = [{ ...(await r.json()), source: 'Open Food Facts' }];
+        } else {
+          const r = await fetch('/api/lookup?q=' + encodeURIComponent(term));
+          if (mine !== token) return;
+          if (r.status === 429) { clear(); say('Lookup limit reached. Add your own API key in ', settingsLink(), ', or enter the values by hand.'); return; }
+          if (r.status === 403) { clear(); say('USDA rejected the API key. Check ', settingsLink(), '.'); return; }
+          if (!r.ok) throw new Error(String(r.status));
+          found = (await r.json()).map((h) => ({ ...h, source: 'USDA' }));
+        }
+        if (mine !== token) return;
+        show(found);
+        say(found.length ? `${found.length} ${found.length === 1 ? 'result' : 'results'}. Choose one to fill in the values.` : 'No results. Enter the values by hand.');
+      } catch (e) {
+        if (mine !== token) return;
+        clear();
+        say('Lookup failed. Enter the values by hand.');
+      }
+    };
+
+    go.addEventListener('click', search);
+    q.addEventListener('keydown', (e) => {
+      const items = $$('.hit', list).filter((x) => !x.classList.contains('skel'));
+      if (e.key === 'Enter') {
+        e.preventDefault(); // Enter searches; it never saves the form
+        if (active >= 0 && hits[active]) pick(hits[active]); else search();
+      } else if (e.key === 'ArrowDown' && items.length) {
+        e.preventDefault();
+        setActive((active + 1) % items.length);
+      } else if (e.key === 'ArrowUp' && items.length) {
+        e.preventDefault();
+        setActive(active <= 0 ? items.length - 1 : active - 1);
+      } else if (e.key === 'Escape' && !list.hidden) {
+        e.preventDefault();
+        clear();
+      }
+    });
+    if (name && !q.value) q.value = name.value;
+  };
+
+  document.addEventListener('DOMContentLoaded', () => {
+    initDrawer();
+    initConfirm();
+    initMenus();
+    initTheme();
+    initAppearanceForm();
+    initNewFolder();
+    initSlash();
+    initStepper();
+    initIngredientFilter();
+    initRecipeForm();
+    initFinder();
+  });
+})();
