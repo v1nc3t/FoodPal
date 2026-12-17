@@ -1,5 +1,6 @@
 /* FoodPal: progressive enhancement. Every page works without this file; it adds the drawer, the confirm dialog,
-   live appearance settings, the ingredient combobox, live filtering and the nutrition finder.
+   live appearance settings, the ingredient combobox, live filtering, the nutrition finder, the shopping list's
+   check boxes and copy button, photo uploads and the print buttons.
    User data is only ever written with textContent / attributes, never innerHTML. */
 (() => {
   'use strict';
@@ -602,6 +603,195 @@
     if (name && !q.value) q.value = name.value;
   };
 
+
+  // ---------- messages from script ----------
+  const flashError = (msg) => {
+    const main = $('#main');
+    if (!main) return;
+    $$('.notice.js-notice', main).forEach((n) => n.remove());
+    const n = el('div', 'notice error js-notice');
+    n.setAttribute('role', 'alert');
+    n.append(svg('alert'), el('span', '', msg));
+    main.prepend(n);
+    n.scrollIntoView({ block: 'nearest' });
+  };
+  const toLogin = () => location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search));
+  // A fetch the server can recognise as ours: it answers with JSON or 204 instead of a redirect.
+  const post = (url, body) => fetch(url, { method: 'POST', body, headers: { 'X-Requested-With': 'fetch' } });
+
+  // ---------- print buttons ----------
+  const initPrint = () => {
+    $$('[data-print]').forEach((b) => b.addEventListener('click', () => window.print()));
+  };
+
+  // ---------- photos ----------
+  const PHOTO_MAX = 5 * 1024 * 1024;
+  const PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+
+  // Shows the photo card the way the server now has it (version = null: no photo).
+  const applyPhoto = (card, version) => {
+    const img = $('.photo-thumb img', card), ph = $('.photo-thumb .ph', card);
+    const has = Boolean(version);
+    if (has) img.src = card.dataset.photoSrc + '?v=' + version;
+    img.hidden = !has;
+    ph.hidden = has;
+    $('.photo-remove', card).hidden = !has;
+    $('.file-label', card).textContent = has ? 'Change photo' : 'Add photo';
+  };
+
+  // A photo form of the edit page: sent without leaving the page, so nothing typed in the recipe form is lost.
+  const sendLive = async (form) => {
+    const card = form.closest('[data-photo-card]');
+    form.classList.add('busy');
+    try {
+      // The upload is multipart; the remove button is an ordinary urlencoded form.
+      const fields = new FormData(form);
+      const r = await post(form.action, form.enctype === 'multipart/form-data' ? fields : new URLSearchParams(fields));
+      if (r.status === 401) { toLogin(); return; }
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { flashError(data.error || 'That did not work. Please try again.'); return; }
+      $$('.notice.js-notice').forEach((n) => n.remove());
+      applyPhoto(card, data.version);
+    } catch (e) {
+      flashError('Could not reach the server. Please try again.');
+    } finally {
+      form.classList.remove('busy');
+      form.reset();
+      delete form.dataset.confirmed;
+    }
+  };
+
+  const initPhotos = () => {
+    document.addEventListener('change', (e) => {
+      const input = e.target;
+      if (!(input instanceof HTMLInputElement) || input.type !== 'file' || !input.closest('.photo-form')) return;
+      const file = input.files && input.files[0];
+      const form = input.form;
+      if (!file) return;
+      // The server checks all of this again; here it only saves a long upload that would be refused.
+      if (file.size > PHOTO_MAX) { flashError('That photo is larger than 5 MB. Choose a smaller one.'); form.reset(); return; }
+      if (file.type && !PHOTO_TYPES.includes(file.type)) { flashError('That file is not a JPEG, PNG or WebP image.'); form.reset(); return; }
+      if (!form.hasAttribute('data-live')) {
+        $('.file-label', form).textContent = 'Uploading\u2026';
+        form.classList.add('busy');
+      }
+      form.requestSubmit();
+    });
+    // Registered after the confirm dialog's listener: a form that asks first is only sent once it is confirmed.
+    document.addEventListener('submit', (e) => {
+      const form = e.target;
+      if (e.defaultPrevented || !(form instanceof HTMLFormElement) || !form.hasAttribute('data-live')) return;
+      e.preventDefault();
+      sendLive(form);
+    });
+    $$('.dropzone').forEach((zone) => {
+      ['dragenter', 'dragover'].forEach((ev) => zone.addEventListener(ev, () => zone.classList.add('drag')));
+      ['dragleave', 'drop'].forEach((ev) => zone.addEventListener(ev, () => zone.classList.remove('drag')));
+    });
+  };
+
+  // ---------- shopping list ----------
+  const copyText = async (text) => {
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* fall through to the old way */ }
+    }
+    const box = el('textarea');
+    box.value = text;
+    box.setAttribute('readonly', '');
+    box.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+    document.body.append(box);
+    box.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    box.remove();
+    return ok;
+  };
+
+  // After "Add" the page comes back at #add. The browser's own jump to the fragment happens after the scripts
+  // have run and would drop the focus, so the field is focused once the page has loaded.
+  const focusAddBox = () => {
+    const focus = () => { const box = $('#shop-name'); if (box) box.focus(); };
+    if (document.readyState === 'complete') focus(); else window.addEventListener('load', focus, { once: true });
+  };
+
+  const initShopping = () => {
+    const open = $('#shop-open'), done = $('#shop-done');
+    if (location.hash === '#add') focusAddBox();
+    if (!open || !done) return;
+    const doneGroup = $('#shop-done-group'), none = $('#shop-none');
+    const side = $('.side-item[href="/shopping"] .count');
+
+    const refresh = () => {
+      const o = open.children.length, d = done.children.length;
+      $$('[data-shop-open-n]').forEach((n) => { n.textContent = o; });
+      $$('[data-shop-done-n]').forEach((n) => { n.textContent = d; });
+      $$('[data-shop-open]').forEach((n) => n.replaceChildren(num(o), o === 1 ? ' item' : ' items'));
+      $$('[data-shop-done]').forEach((n) => n.replaceChildren(num(d), d === 1 ? ' item' : ' items'));
+      if (side) side.textContent = o;
+      doneGroup.hidden = d === 0;
+      none.hidden = o !== 0;
+    };
+
+    const setChecked = (li, checked) => {
+      const name = $('.shop-name', li).textContent;
+      const label = checked ? `Put ${name} back on the list` : `Mark ${name} as bought`;
+      li.dataset.checked = checked ? '1' : '0';
+      $('input[name=checked]', li).value = checked ? '0' : '1';
+      const btn = $('.chk', li);
+      btn.setAttribute('aria-checked', String(checked));
+      btn.setAttribute('aria-label', label);
+      btn.title = label;
+      // Back among its group in the order the items were added.
+      const target = checked ? done : open, pos = Number(li.dataset.pos);
+      const after = Array.from(target.children).find((x) => Number(x.dataset.pos) > pos);
+      target.insertBefore(li, after || null);
+      refresh();
+    };
+
+    document.addEventListener('submit', async (e) => {
+      const form = e.target;
+      if (!(form instanceof HTMLFormElement) || !form.classList.contains('shop-check')) return;
+      e.preventDefault();
+      const li = form.closest('.shop-item'), btn = $('.chk', form);
+      const want = $('input[name=checked]', form).value;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const r = await post(form.action, new URLSearchParams({ checked: want }));
+        if (r.status === 401) { toLogin(); return; }
+        if (!r.ok) throw new Error(String(r.status));
+        setChecked(li, want === '1');
+      } catch (err) {
+        flashError('Could not update the list. Check your connection and try again.');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    // The whole row is a target, not only the little box.
+    document.addEventListener('click', (e) => {
+      const li = e.target instanceof Element && e.target.closest('.shop-item');
+      if (!li || e.target.closest('button, a, form, input')) return;
+      $('form.shop-check', li).requestSubmit();
+    });
+
+    const copy = $('[data-copy]');
+    if (copy) {
+      const label = $('span', copy), icon = $('use', copy);
+      let timer = 0;
+      copy.addEventListener('click', async () => {
+        const lines = $$('.shop-item', open).map((li) => {
+          const q = $('.shop-qty', li);
+          return '- ' + (q ? q.textContent.replace(/\s+/g, ' ').trim() + ' ' : '') + $('.shop-name', li).textContent;
+        });
+        const ok = lines.length ? await copyText(lines.join('\n')) : null;
+        label.textContent = ok === null ? 'Nothing to copy' : ok ? 'Copied' : 'Copy failed';
+        if (ok) icon.setAttribute('href', '#i-check');
+        clearTimeout(timer);
+        timer = setTimeout(() => { label.textContent = 'Copy'; icon.setAttribute('href', '#i-copy'); }, 2000);
+      });
+    }
+  };
+
   document.addEventListener('DOMContentLoaded', () => {
     initDrawer();
     initConfirm();
@@ -614,5 +804,8 @@
     initIngredientFilter();
     initRecipeForm();
     initFinder();
+    initPhotos();
+    initPrint();
+    initShopping();
   });
 })();

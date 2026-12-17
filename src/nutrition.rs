@@ -1,6 +1,6 @@
 //! Units, scaling, nutrition totals, the bundled Livsmedelsverket food list and the Open Food Facts barcode lookup.
 
-use crate::db::{Item, known_allergens};
+use crate::db::{Ingredient, Item, known_allergens};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 pub const UNITS: [&str; 8] = ["g", "kg", "ml", "l", "tsp", "tbsp", "cup", "pc"];
 
-/// Grams in one unit, or None when the unit cannot be converted (pc).
+/// Grams in one unit, or None when the unit cannot be converted (pc: that depends on the ingredient, see `grams`).
 pub fn grams_per_unit(unit: &str) -> Option<f64> {
     match unit {
         "g" => Some(1.0),
@@ -40,7 +40,7 @@ pub struct Totals {
     pub protein: f64,
     pub fat: f64,
     pub carbs: f64,
-    /// True when some items (counted by piece) could not be included.
+    /// True when some items (counted by piece, without a piece weight) could not be included; `uncounted` names them.
     pub skipped: bool,
 }
 
@@ -56,15 +56,35 @@ impl Totals {
     }
 }
 
+/// Grams of one recipe line, or None when it cannot be converted: a count in pieces needs the ingredient's piece weight.
+pub fn grams(i: &Item) -> Option<f64> {
+    let per_unit = match i.unit.as_str() {
+        "pc" => i.ingredient.grams_per_piece,
+        unit => grams_per_unit(unit),
+    };
+    per_unit.map(|g| i.quantity * g)
+}
+
+/// The ingredients whose lines are left out of the totals, each once, in recipe order.
+pub fn uncounted(items: &[Item]) -> Vec<&Ingredient> {
+    let mut out: Vec<&Ingredient> = Vec::new();
+    for i in items.iter().filter(|i| grams(i).is_none()) {
+        if !out.iter().any(|o| o.id == i.ingredient.id) {
+            out.push(&i.ingredient);
+        }
+    }
+    out
+}
+
 /// Nutrition of the whole recipe as written (base servings).
 pub fn totals(items: &[Item]) -> Totals {
     let mut t = Totals::default();
     for i in items {
-        let Some(grams) = grams_per_unit(&i.unit) else {
+        let Some(grams) = grams(i) else {
             t.skipped = true;
             continue;
         };
-        let per100 = i.quantity * grams / 100.0;
+        let per100 = grams / 100.0;
         t.kcal += per100 * i.ingredient.kcal;
         t.protein += per100 * i.ingredient.protein;
         t.fat += per100 * i.ingredient.fat;
@@ -254,10 +274,18 @@ mod tests {
 
     fn item(kcal: f64, quantity: f64, unit: &str) -> Item {
         Item {
-            ingredient: Ingredient { id: 1, name: "x".into(), kcal, protein: kcal / 10.0, fat: 1.0, carbs: 2.0, allergens: Vec::new() },
+            ingredient: Ingredient { id: 1, name: "x".into(), kcal, protein: kcal / 10.0, fat: 1.0, carbs: 2.0, allergens: Vec::new(), grams_per_piece: None },
             quantity,
             unit: unit.into(),
+            note: String::new(),
         }
+    }
+
+    /// A line in pieces of an ingredient with the given id, name and piece weight.
+    fn pieces(id: i64, name: &str, grams_per_piece: Option<f64>, quantity: f64) -> Item {
+        let mut i = item(100.0, quantity, "pc");
+        i.ingredient = Ingredient { id, name: name.into(), grams_per_piece, ..i.ingredient };
+        i
     }
 
     #[test]
@@ -298,6 +326,40 @@ mod tests {
         assert_eq!(half.kcal, 50.0);
         assert!(half.skipped);
         assert_eq!(totals(&[]), Totals::default());
+    }
+
+    #[test]
+    fn pieces_use_the_piece_weight() {
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} != {b}");
+        // 3 eggs of 50 g at 100 kcal/100 g = 150 kcal; 200 g of another ingredient at 50 kcal/100 g = 100 kcal.
+        let t = totals(&[pieces(1, "Egg", Some(50.0), 3.0), item(50.0, 200.0, "g")]);
+        close(t.kcal, 250.0);
+        close(t.fat, 1.5 + 2.0); // 1 g fat per 100 g on 150 g and on 200 g
+        assert!(!t.skipped);
+        assert_eq!(grams(&pieces(1, "Egg", Some(50.0), 1.5)), Some(75.0));
+        assert_eq!(grams(&pieces(1, "Egg", None, 3.0)), None);
+        // The weight only matters for "pc": a mass or volume line ignores it.
+        let mut by_weight = item(100.0, 2.0, "g");
+        by_weight.ingredient.grams_per_piece = Some(50.0);
+        assert_eq!(grams(&by_weight), Some(2.0));
+        // 0 pieces count as nothing, not as unknown.
+        assert_eq!(grams(&pieces(1, "Egg", Some(50.0), 0.0)), Some(0.0));
+    }
+
+    #[test]
+    fn uncounted_names_each_ingredient_once() {
+        let items = [
+            pieces(1, "Eggs", None, 2.0),
+            item(50.0, 100.0, "g"),
+            pieces(2, "Lemons", Some(80.0), 1.0), // has a weight: counted
+            pieces(3, "Bananas", None, 1.0),
+            pieces(1, "Eggs", None, 1.0), // the same ingredient again
+        ];
+        let names: Vec<&str> = uncounted(&items).iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Eggs", "Bananas"]);
+        assert!(totals(&items).skipped);
+        assert!(uncounted(&[item(1.0, 1.0, "g"), pieces(2, "Lemons", Some(80.0), 1.0)]).is_empty());
+        assert!(uncounted(&[]).is_empty());
     }
 
     #[test]

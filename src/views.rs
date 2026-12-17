@@ -1,8 +1,9 @@
 //! HTML pages (maud). Styles live in `assets/style.css`, behavior in `assets/app.js`
 //! and the icon sprite in `assets/sprite.svg`; all three are embedded in the binary.
 
-use crate::db::{ALLERGENS, Counts, Folder, Ingredient, Item, Recipe, Scope};
+use crate::db::{ALLERGENS, Counts, Folder, Ingredient, Item, Recipe, Scope, ShopItem};
 use crate::nutrition::{self, UNITS, fmt_qty};
+use crate::shopping;
 use crate::prefs::{self, Appearance};
 use maud::{DOCTYPE, Html, html};
 use serde_json::{Value, json};
@@ -23,6 +24,10 @@ pub struct RecipeForm {
     pub steps: String,
     /// A folder id, or empty for unfiled.
     pub folder_id: String,
+    pub description: String,
+    pub prep_minutes: String,
+    pub cook_minutes: String,
+    pub source_url: String,
     pub rows: Vec<RowForm>,
 }
 
@@ -31,6 +36,7 @@ pub struct RowForm {
     pub ingredient_id: String,
     pub quantity: String,
     pub unit: String,
+    pub note: String,
 }
 
 impl RecipeForm {
@@ -50,12 +56,17 @@ impl RecipeForm {
             servings: r.servings.to_string(),
             steps: r.steps.clone(),
             folder_id: r.folder_id.map(|f| f.to_string()).unwrap_or_default(),
+            description: r.description.clone(),
+            prep_minutes: r.prep_minutes.map(|m| m.to_string()).unwrap_or_default(),
+            cook_minutes: r.cook_minutes.map(|m| m.to_string()).unwrap_or_default(),
+            source_url: r.source_url.clone(),
             rows: items
                 .iter()
                 .map(|i| RowForm {
                     ingredient_id: i.ingredient.id.to_string(),
                     quantity: i.quantity.to_string(),
                     unit: i.unit.clone(),
+                    note: i.note.clone(),
                 })
                 .collect(),
         }
@@ -70,6 +81,8 @@ pub struct IngredientForm {
     pub fat: String,
     pub carbs: String,
     pub allergens: Vec<&'static str>,
+    /// Grams in one piece; empty for "not set".
+    pub grams_per_piece: String,
 }
 
 impl IngredientForm {
@@ -94,6 +107,7 @@ impl From<&Ingredient> for IngredientForm {
             fat: i.fat.to_string(),
             carbs: i.carbs.to_string(),
             allergens: i.allergens.clone(),
+            grams_per_piece: i.grams_per_piece.map(|g| g.to_string()).unwrap_or_default(),
         }
     }
 }
@@ -108,7 +122,7 @@ pub struct ListQuery {
 }
 
 /// Percent-encodes everything but unreserved characters.
-fn urlenc(s: &str) -> String {
+pub fn urlenc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
@@ -164,6 +178,8 @@ pub struct Shell {
     pub folders: Vec<Folder>,
     pub counts: Counts,
     pub back: String,
+    /// True when a password is set: the sidebar then has a "Sign out" button.
+    pub sign_out: bool,
 }
 
 impl Shell {
@@ -173,6 +189,7 @@ impl Shell {
             folders: Vec::new(),
             counts: Counts::default(),
             back: "/".into(),
+            sign_out: false,
         }
     }
 
@@ -310,6 +327,7 @@ pub enum Active {
     Favorites,
     Unfiled,
     Folder(i64),
+    Shopping,
     Ingredients,
     Settings,
     None,
@@ -387,6 +405,7 @@ fn sidebar(sh: &Shell, p: &Page) -> Html {
                     (side_item("/", "chef-hat", "All recipes", Some(sh.counts.all), cur(on(Active::All), p.exact)))
                     (side_item("/?fav=1", "star", "Favorites", Some(sh.counts.favorites), cur(on(Active::Favorites), p.exact)))
                     (side_item("/?folder=unfiled", "file", "Unfiled", Some(sh.counts.unfiled), cur(on(Active::Unfiled), p.exact)))
+                    (side_item("/shopping", "shopping-cart", "Shopping list", Some(sh.counts.shopping), cur(on(Active::Shopping), p.exact)))
                 }
                 nav aria-label="Folders" {
                     p.side-label { "Folders" }
@@ -410,6 +429,11 @@ fn sidebar(sh: &Shell, p: &Page) -> Html {
                         input type="hidden" name="back" value=(sh.back);
                         input type="hidden" name="theme" value=(next);
                         button.theme-btn type="submit" aria-label=(theme_label) title=(theme_label) { (icon(theme_icon)) }
+                    }
+                }
+                @if sh.sign_out {
+                    form.side-signout method="post" action="/logout" {
+                        button.side-item type="submit" { (icon("log-out")) span.side-name { "Sign out" } }
                     }
                 }
             }
@@ -438,42 +462,67 @@ fn crumbs(items: &[(String, Option<String>)]) -> Html {
     }
 }
 
-fn layout(sh: &Shell, p: Page, body: Html) -> Html {
-    let pf = &sh.prefs;
+/// The HTML document around a page's body: head, appearance settings, icon sprite.
+fn document(pf: &Appearance, title: &str, body: Html) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" data-theme=(pf.theme) data-size=(pf.size) data-density=(pf.density) data-motion=(if pf.reduce_motion { "reduce" } else { "auto" }) {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (p.title) " - FoodPal" }
+                title { (title) " - FoodPal" }
                 link rel="icon" href=(FAVICON);
                 link rel="stylesheet" href="/assets/style.css";
                 script src="/assets/app.js" {}
             }
             body {
                 (SPRITE)
-                a.skip href="#main" { "Skip to content" }
-                div.app {
-                    header.mbar {
-                        button.btn.ghost.icon.menu-btn type="button" aria-label="Open menu" aria-controls="sidebar" aria-expanded="false" { (icon("menu")) }
-                        a.brand href="/" { (icon_c("logo", "logo")) span { "FoodPal" } }
-                        a.btn.primary.icon href=(p.new_href) aria-label="New recipe" title="New recipe" { (icon("plus")) }
-                    }
-                    (sidebar(sh, &p))
-                    div.backdrop hidden {}
-                    div.main-col {
-                        div.toolbar {
-                            (crumbs(&p.crumbs))
-                            div.tools { (p.tools) }
-                        }
-                        main id="main" class={"content " (p.width)} tabindex="-1" { (body) }
-                        @if let Some(s) = &p.status { footer.statusbar { (s) } }
-                    }
-                }
+                (body)
             }
         }
     }
+}
+
+fn layout(sh: &Shell, p: Page, body: Html) -> Html {
+    document(&sh.prefs, &p.title, html! {
+        a.skip href="#main" { "Skip to content" }
+        div.app {
+            header.mbar {
+                button.btn.ghost.icon.menu-btn type="button" aria-label="Open menu" aria-controls="sidebar" aria-expanded="false" { (icon("menu")) }
+                a.brand href="/" { (icon_c("logo", "logo")) span { "FoodPal" } }
+                a.btn.primary.icon href=(p.new_href) aria-label="New recipe" title="New recipe" { (icon("plus")) }
+            }
+            (sidebar(sh, &p))
+            div.backdrop hidden {}
+            div.main-col {
+                div.toolbar {
+                    (crumbs(&p.crumbs))
+                    div.tools { (p.tools) }
+                }
+                main id="main" class={"content " (p.width)} tabindex="-1" { (body) }
+                @if let Some(s) = &p.status { footer.statusbar { (s) } }
+            }
+        }
+    })
+}
+
+/// The sign-in page: a card in the middle of the screen, no sidebar (there is nothing to open yet).
+pub fn login(pf: &Appearance, error: Option<&str>, next: &str) -> Html {
+    document(pf, "Sign in", html! {
+        main.login id="main" {
+            form.login-card method="post" action="/login" {
+                div.login-brand { (icon_c("logo", "logo")) h1 { "FoodPal" } }
+                p.muted { "Enter the password to continue." }
+                (alert(error))
+                input type="hidden" name="next" value=(next);
+                div.field {
+                    label for="password" { "Password" }
+                    input id="password" name="password" type="password" required autofocus autocomplete="current-password";
+                }
+                button.btn.primary.block type="submit" { (icon("log-out")) span { "Sign in" } }
+            }
+        }
+    })
 }
 
 fn new_recipe_button(href: &str) -> Html {
@@ -485,9 +534,9 @@ fn plain_search() -> Html {
     html! {
         form.search-form method="get" action="/" role="search" {
             label.search {
-                span.sr { "Search recipes" }
+                span.sr { "Search recipes or ingredients" }
                 (icon("search"))
-                input type="search" name="q" placeholder="Search recipes" autocomplete="off";
+                input type="search" name="q" placeholder="Search recipes or ingredients" autocomplete="off";
                 kbd { "/" }
             }
             button.sr type="submit" tabindex="-1" { "Search" }
@@ -497,6 +546,22 @@ fn plain_search() -> Html {
 
 // ---------- recipe list ----------
 
+/// Where a recipe's photo is served; the version makes a changed photo a new URL (the old one is cached for a year).
+fn photo_url(id: i64, version: i64) -> String {
+    format!("/recipes/{id}/photo?v={version}")
+}
+
+/// The recipe's photo cropped to fill its box, or the chef's hat when it has none. The image is decoration here: the link names the recipe.
+fn thumb(r: &Recipe) -> Html {
+    html! {
+        @if let Some(v) = r.photo_version {
+            img src=(photo_url(r.id, v)) alt="" loading="lazy" decoding="async";
+        } @else {
+            (icon("chef-hat"))
+        }
+    }
+}
+
 fn recipe_row(sh: &Shell, c: &Card, folder_col: bool) -> Html {
     let r = &c.recipe;
     let folder = r.folder_id.and_then(|id| sh.folder(id));
@@ -504,7 +569,7 @@ fn recipe_row(sh: &Shell, c: &Card, folder_col: bool) -> Html {
         li {
             a.row href={"/recipes/" (r.id)} {
                 span.c-name {
-                    span.ico { (icon("chef-hat")) }
+                    span class={"ico" @if r.photo_version.is_some() { " photo" }} { (thumb(r)) }
                     span.nm { (r.title) }
                     @if r.favorite { span.fav role="img" aria-label="Favorite" { (icon_c("star", "fill")) } }
                 }
@@ -539,7 +604,7 @@ fn recipe_tile(sh: &Shell, c: &Card, folder_col: bool) -> Html {
     html! {
         li {
             a.tile href={"/recipes/" (r.id)} {
-                span.tile-ico { (icon("chef-hat")) @if r.favorite { span.fav role="img" aria-label="Favorite" { (icon_c("star", "fill")) } } }
+                span class={"tile-ico" @if r.photo_version.is_some() { " photo" }} { (thumb(r)) @if r.favorite { span.fav role="img" aria-label="Favorite" { (icon_c("star", "fill")) } } }
                 span.tile-name { (r.title) }
                 span.tile-meta {
                     span { span.mono { (r.servings) } " " (servings_label(r.servings)) }
@@ -654,9 +719,9 @@ pub fn index(sh: &Shell, q: &ListQuery, cards: &[Card]) -> Html {
             }
             @if let Some(v) = q.view { input type="hidden" name="view" value=(v); }
             label.search {
-                span.sr { "Search recipes" }
+                span.sr { "Search recipes or ingredients" }
                 (icon("search"))
-                input type="search" name="q" value=(q.q) placeholder="Search recipes" autocomplete="off";
+                input type="search" name="q" value=(q.q) placeholder="Search recipes or ingredients" autocomplete="off";
                 kbd { "/" }
             }
             button.sr type="submit" tabindex="-1" { "Search" }
@@ -793,11 +858,13 @@ fn ing_row(r: &RowForm, ings: &[Ingredient]) -> Html {
                 }))
             }
             input.mono name="quantity" type="number" inputmode="decimal" min="0" step="any" placeholder="Qty" aria-label="Quantity" value=(r.quantity);
-            (select_wrap(html! {
+            div.select.unit-sel {
                 select name="unit" aria-label="Unit" {
                     @for u in UNITS { option value=(u) selected[r.unit == u] { (u) } }
                 }
-            }))
+                (icon("chevron-down"))
+            }
+            input.ing-note name="note" maxlength="100" placeholder="note, e.g. chopped" aria-label="Note" autocomplete="off" value=(r.note);
             button.btn.ghost.icon.remove type="button" aria-label="Remove ingredient" title="Remove ingredient" { (icon("x")) }
         }
     }
@@ -833,6 +900,7 @@ fn json_for_script(v: &Value) -> Html {
     Html::from_already_escaped(v.to_string().replace('<', "\\u003c"))
 }
 
+/// The recipe form. `photo` is (recipe id, photo version) when editing a saved recipe: the page then also has the photo card.
 pub fn recipe_form(
     sh: &Shell,
     action: &str,
@@ -840,6 +908,7 @@ pub fn recipe_form(
     f: &RecipeForm,
     ings: &[Ingredient],
     error: Option<&str>,
+    photo: Option<(i64, Option<i64>)>,
 ) -> Html {
     let editing = action != "/recipes";
     let folder = f.folder_id.parse::<i64>().ok().and_then(|id| sh.folder(id));
@@ -872,11 +941,16 @@ pub fn recipe_form(
             (notice("info", "There are no ingredients yet. Create an ingredient first, then add it to a recipe."))
             p { a.btn href="/ingredients/new" { (icon("plus")) span { "New ingredient" } } }
         }
+        @if let Some((id, version)) = photo { (photo_card(id, version)) }
         form.stack.recipe-form method="post" action=(action) {
             section.card {
                 div.field {
                     label for="title" { "Title" }
                     input id="title" name="title" required maxlength="200" value=(f.title);
+                }
+                div.field {
+                    label for="description" { "Description" span.hint { " optional" } }
+                    textarea.short id="description" name="description" rows="3" maxlength="500" placeholder="A line or two about the dish" { (f.description) }
                 }
                 div.grid-2 {
                     div.field {
@@ -892,6 +966,32 @@ pub fn recipe_form(
                             }
                         }))
                     }
+                }
+            }
+            section.card aria-labelledby="details-title" {
+                div.card-head {
+                    h2 id="details-title" { (icon("clock")) "Time and source" span.sub { "optional" } }
+                }
+                div.grid-2 {
+                    div.field {
+                        label for="prep_minutes" { "Prep time" }
+                        div.suffix-wrap {
+                            input.mono id="prep_minutes" name="prep_minutes" type="number" inputmode="numeric" min="0" max="1440" step="1" value=(f.prep_minutes);
+                            span.suffix aria-hidden="true" { "min" }
+                        }
+                    }
+                    div.field {
+                        label for="cook_minutes" { "Cook time" }
+                        div.suffix-wrap {
+                            input.mono id="cook_minutes" name="cook_minutes" type="number" inputmode="numeric" min="0" max="1440" step="1" value=(f.cook_minutes);
+                            span.suffix aria-hidden="true" { "min" }
+                        }
+                    }
+                }
+                div.field {
+                    label for="source_url" { "Source" }
+                    input id="source_url" name="source_url" type="url" maxlength="500" placeholder="https://example.com/recipe" autocomplete="off" value=(f.source_url);
+                    p.hint { "Where the recipe comes from. Only web addresses starting with http:// or https://." }
                 }
             }
             section.card aria-labelledby="ing-title" {
@@ -927,8 +1027,133 @@ fn macro_split(protein: f64, fat: f64, carbs: f64) -> Option<[f64; 3]> {
     (sum > 0.0).then(|| kcal.map(|k| k / sum * 100.0))
 }
 
+// ---------- photos ----------
+
+/// A one-off message above a recipe page.
+pub enum Flash<'a> {
+    /// This many ingredients were just put on the shopping list.
+    Added(i64),
+    Error(&'a str),
+}
+
+fn flash(f: &Flash) -> Html {
+    match f {
+        Flash::Added(0) => html! {
+            div.notice.info role="status" { (icon("info")) span { "This recipe has no ingredients to add. " a href="/shopping" { "View shopping list" } } }
+        },
+        Flash::Added(n) => html! {
+            div.notice.success role="status" { (icon("circle-check")) span { "Added " (plural(*n, "item", "items")) " to your shopping list. " a href="/shopping" { "View shopping list" } } }
+        },
+        Flash::Error(m) => notice("error", m),
+    }
+}
+
+/// The upload form of a photo: a label that looks like a button (or a drop zone) around the file input.
+/// With script a chosen file is sent at once; without it the "Upload" button does that.
+/// `from` says which page to come back to. `live` forms are sent by script without leaving the page.
+fn photo_upload(id: i64, from: &str, label: &str, class: &str, live: bool) -> Html {
+    html! {
+        form.photo-form method="post" action={"/recipes/" (id) "/photo"} enctype="multipart/form-data" data-live[live] {
+            input type="hidden" name="from" value=(from);
+            label class={"file-btn " (class)} {
+                (icon("image-plus"))
+                span.file-label { (label) }
+                input type="file" name="photo" accept="image/jpeg,image/png,image/webp" required;
+            }
+            button.btn.primary.upload type="submit" { (icon("upload")) span { "Upload" } }
+        }
+    }
+}
+
+fn photo_remove(id: i64, from: &str, live: bool, hidden: bool) -> Html {
+    html! {
+        form.inline.photo-remove method="post" action={"/recipes/" (id) "/photo/delete"} hidden[hidden] data-live[live]
+            data-confirm="Remove this photo? The rest of the recipe stays as it is." data-confirm-label="Remove photo" {
+            input type="hidden" name="from" value=(from);
+            button.btn.danger type="submit" { (icon("trash")) span { "Remove photo" } }
+        }
+    }
+}
+
+/// The photo card of the edit page, outside the recipe form (a file cannot ride along with it). Script updates it in
+/// place, so a photo can be changed without losing what was typed in the form below.
+fn photo_card(id: i64, version: Option<i64>) -> Html {
+    html! {
+        section.card.photo-card aria-labelledby="photo-title" data-photo-card data-photo-src={"/recipes/" (id) "/photo"} {
+            div.card-head { h2 id="photo-title" { (icon("image")) "Photo" } }
+            div.photo-row {
+                div.photo-thumb {
+                    img src=[version.map(|v| photo_url(id, v))] alt="Current photo" hidden[version.is_none()];
+                    span.ph hidden[version.is_some()] { (icon("image")) }
+                }
+                div.photo-actions {
+                    (photo_upload(id, "edit", if version.is_some() { "Change photo" } else { "Add photo" }, "dropzone", true))
+                    (photo_remove(id, "edit", true, version.is_none()))
+                }
+            }
+            p.hint { "JPEG, PNG or WebP, up to 5 MB. Changing the photo does not touch the form below." }
+        }
+    }
+}
+
+// ---------- recipe view ----------
+
+/// "45 min", "1 h 15 min", "2 h".
+pub fn minutes_label(m: i64) -> String {
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// The parts of the time line: Prep and Cook when set (above 0), and Total when there are both.
+fn time_parts(prep: Option<i64>, cook: Option<i64>) -> Vec<(&'static str, String)> {
+    let (prep, cook) = (prep.filter(|m| *m > 0), cook.filter(|m| *m > 0));
+    let mut parts = Vec::new();
+    if let Some(m) = prep {
+        parts.push(("Prep", minutes_label(m)));
+    }
+    if let Some(m) = cook {
+        parts.push(("Cook", minutes_label(m)));
+    }
+    if let (Some(p), Some(c)) = (prep, cook) {
+        parts.push(("Total", minutes_label(p + c)));
+    }
+    parts
+}
+
+/// The host of a http(s) address ("example.com"), or None for anything else (no scheme, javascript:, no host, spaces ...).
+/// Used both to check a source address when it is saved and to show it.
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = ["https://", "http://"].iter().find_map(|scheme| {
+        url.get(..scheme.len())
+            .filter(|s| s.eq_ignore_ascii_case(scheme))
+            .map(|_| &url[scheme.len()..])
+    })?;
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?; // drop "user:password@"
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next()?, // [::1]:8080
+        None => host_port.split(':').next()?,
+    };
+    let host = host.trim_end_matches('.');
+    let valid = !host.is_empty() && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    valid.then(|| host.to_lowercase())
+}
+
 /// `n` is the number of servings to display (quantities and totals are rescaled to it).
-pub fn recipe(sh: &Shell, r: &Recipe, items: &[Item], n: i64, allergens: &[&str]) -> Html {
+pub fn recipe(
+    sh: &Shell,
+    r: &Recipe,
+    items: &[Item],
+    n: i64,
+    allergens: &[&str],
+    notice_above: Option<Flash>,
+) -> Html {
     let base = nutrition::totals(items);
     let whole = base.scaled(n as f64 / r.servings as f64);
     let per = base.scaled(1.0 / r.servings as f64);
@@ -937,6 +1162,9 @@ pub fn recipe(sh: &Shell, r: &Recipe, items: &[Item], n: i64, allergens: &[&str]
     let folder = r.folder_id.and_then(|fid| sh.folder(fid));
     let split = macro_split(per.protein, per.fat, per.carbs);
     let steps: Vec<&str> = r.steps.lines().filter(|l| !l.trim().is_empty()).collect();
+    let times = time_parts(r.prep_minutes, r.cook_minutes);
+    let source = url_host(&r.source_url);
+    let missing = nutrition::uncounted(items);
 
     let mut page = Page::new(
         &r.title,
@@ -968,13 +1196,36 @@ pub fn recipe(sh: &Shell, r: &Recipe, items: &[Item], n: i64, allergens: &[&str]
         @for f in &sh.folders { option value=(f.id) selected[r.folder_id == Some(f.id)] { (f.name) } }
     };
     let body = html! {
+        @if let Some(f) = &notice_above { (flash(f)) }
         article.doc {
+            @if let Some(v) = r.photo_version {
+                figure.hero {
+                    img src=(photo_url(id, v)) alt=(format!("Photo of {}", r.title));
+                    figcaption.hero-actions {
+                        (photo_upload(id, "view", "Change photo", "btn hero-btn", false))
+                        (photo_remove(id, "view", false, false))
+                    }
+                }
+            }
             header.doc-head {
                 h1 { (r.title) @if r.favorite { span.fav role="img" aria-label="Favorite" { (icon_c("star", "fill")) } } }
+                @if !r.description.is_empty() { p.doc-desc { (r.description) } }
                 p.doc-meta {
-                    span { span.mono { (r.servings) } " " (servings_label(r.servings)) }
+                    span { span.mono { (n) } " " (servings_label(n)) }
                     span { span.mono { (fmt_qty(per.kcal.round())) } " kcal/serving" }
+                    @if !times.is_empty() {
+                        span.times {
+                            (icon("clock"))
+                            @for (i, (label, value)) in times.iter().enumerate() {
+                                @if i > 0 { span.dot aria-hidden="true" { "\u{b7}" } }
+                                span { (label) " " span.mono { (value) } }
+                            }
+                        }
+                    }
                     span { (icon("folder")) @if let Some(f) = folder { a href={"/?folder=" (f.id)} { (f.name) } } @else { "Unfiled" } }
+                    @if let Some(host) = &source {
+                        span.source { (icon("external")) "Source: " a href=(r.source_url) rel="noopener noreferrer nofollow" target="_blank" { (host) } }
+                    }
                 }
                 div.doc-actions {
                     a.btn.primary href={"/recipes/" (id) "/edit"} { (icon("pencil")) span { "Edit" } }
@@ -985,6 +1236,14 @@ pub fn recipe(sh: &Shell, r: &Recipe, items: &[Item], n: i64, allergens: &[&str]
                         }
                     }
                     (action_form(&format!("/recipes/{id}/clone"), "", "copy", "Clone", false, None))
+                    form.inline method="post" action={"/recipes/" (id) "/shop"} {
+                        input type="hidden" name="servings" value=(n);
+                        button.btn type="submit" title=(format!("Add the ingredients for {n} {} to your shopping list", servings_label(n))) {
+                            (icon("shopping-cart")) span { "Add to shopping list" }
+                        }
+                    }
+                    @if r.photo_version.is_none() { (photo_upload(id, "view", "Add photo", "btn", false)) }
+                    button.btn.js-only type="button" data-print { (icon("printer")) span { "Print" } }
                     details.menu.move-menu {
                         summary.btn { (icon("folder-input")) span { "Move to\u{2026}" } }
                         div.menu-panel {
@@ -1008,7 +1267,7 @@ pub fn recipe(sh: &Shell, r: &Recipe, items: &[Item], n: i64, allergens: &[&str]
             div.doc-grid {
                 div.doc-main {
                     section aria-labelledby="ingredients-h" {
-                        h2 id="ingredients-h" { "Ingredients" }
+                        h2 id="ingredients-h" { "Ingredients" span.sub { " for " (n) " " (servings_label(n)) } }
                         @if items.is_empty() {
                             p.muted { "No ingredients." }
                         } @else {
@@ -1016,7 +1275,7 @@ pub fn recipe(sh: &Shell, r: &Recipe, items: &[Item], n: i64, allergens: &[&str]
                                 @for i in items {
                                     li {
                                         span.qty { span.mono { (fmt_qty(nutrition::scale(i.quantity, r.servings, n))) } " " span.unit { (i.unit) } }
-                                        span.ing-name { (i.ingredient.name) }
+                                        span.ing-name { (i.ingredient.name) @if !i.note.is_empty() { span.ing-note { ", " (i.note) } } }
                                     }
                                 }
                             }
@@ -1064,7 +1323,16 @@ pub fn recipe(sh: &Shell, r: &Recipe, items: &[Item], n: i64, allergens: &[&str]
                             span.mono { (one(whole.fat)) } " g fat, "
                             span.mono { (one(whole.carbs)) } " g carbs"
                         }
-                        @if base.skipped { p.total { "Some ingredients counted by piece are not included." } }
+                        @if !missing.is_empty() {
+                            p.total.uncounted {
+                                "Not counted: "
+                                @for (k, ing) in missing.iter().enumerate() {
+                                    @if k > 0 { ", " }
+                                    a href={"/ingredients/" (ing.id) "/edit"} { (ing.name) }
+                                }
+                                " (no piece weight set)"
+                            }
+                        }
                         div.side-allergens {
                             h2.side-h { "Allergens" }
                             @if allergens.is_empty() { p.muted { "No known allergens" } } @else { (chips(allergens, None)) }
@@ -1138,6 +1406,9 @@ pub fn ingredients(sh: &Shell, list: &[Ingredient], q: &str, error: Option<&str>
                                 span.c-name {
                                     span.ico { (icon("carrot")) }
                                     a.nm.stretch href={"/ingredients/" (i.id) "/edit"} { (i.name) }
+                                    @if let Some(g) = i.grams_per_piece {
+                                        span.pcw title="Weight of one piece" { (fmt_qty(g)) " g each" }
+                                    }
                                 }
                                 span.c-num.mono data-label="kcal" { (fmt_qty(i.kcal)) }
                                 span.c-num.mono data-label="protein" { (fmt_qty(i.protein)) span.u { " g" } }
@@ -1220,6 +1491,19 @@ pub fn ingredient_form(
                     (num_field("carbs", "Carbs", "g", &f.carbs))
                 }
             }
+            section.card aria-labelledby="piece-title" {
+                div.card-head {
+                    h2 id="piece-title" { "Pieces" span.sub { "optional" } }
+                }
+                div.field {
+                    label for="grams_per_piece" { "Weight of one piece" }
+                    div.suffix-wrap.narrow {
+                        input.mono id="grams_per_piece" name="grams_per_piece" type="number" inputmode="decimal" min="0" max="10000" step="any" aria-describedby="piece-hint" value=(f.grams_per_piece);
+                        span.suffix aria-hidden="true" { "g" }
+                    }
+                    p.hint id="piece-hint" { "Used when a recipe counts this ingredient in pieces (pc), e.g. one egg \u{2248} 50 g." }
+                }
+            }
             section.card aria-labelledby="all-title" {
                 div.card-head { h2 id="all-title" { "Allergens" } }
                 (allergen_toggles("allergens", &f.allergens))
@@ -1262,6 +1546,95 @@ pub fn folder_form(
             div.form-actions {
                 button.btn.primary type="submit" { (icon("check")) span { "Save folder" } }
                 a.btn href=(cancel) { "Cancel" }
+            }
+        }
+    };
+    layout(sh, page, body)
+}
+
+// ---------- shopping list ----------
+
+fn shop_item(i: &ShopItem) -> Html {
+    let amount = match (i.quantity, i.unit.as_deref()) {
+        (Some(q), Some(u)) => Some(shopping::show(q, u)),
+        _ => None,
+    };
+    let (check_to, check_label) = if i.checked {
+        ("0", format!("Put {} back on the list", i.name))
+    } else {
+        ("1", format!("Mark {} as bought", i.name))
+    };
+    html! {
+        li.shop-item data-id=(i.id) data-pos=(i.position) data-checked=(if i.checked { "1" } else { "0" }) {
+            form.shop-check method="post" action={"/shopping/" (i.id) "/check"} {
+                input type="hidden" name="checked" value=(check_to);
+                button.chk type="submit" role="checkbox" aria-checked=(if i.checked { "true" } else { "false" }) aria-label=(check_label) title=(check_label) { (icon("check")) }
+            }
+            @if let Some((q, u)) = &amount {
+                span.shop-qty.mono { (q) " " span.u { (u) } }
+            }
+            span class={"shop-name" @if amount.is_none() { " wide" }} { (i.name) }
+            form.inline.shop-remove method="post" action={"/shopping/" (i.id) "/delete"} {
+                button.btn.ghost.icon.sm type="submit" aria-label=(format!("Remove {} from the list", i.name)) title="Remove" { (icon("x")) }
+            }
+        }
+    }
+}
+
+pub fn shopping_list(sh: &Shell, items: &[ShopItem], error: Option<&str>, draft: &str) -> Html {
+    let (open, done): (Vec<&ShopItem>, Vec<&ShopItem>) = items.iter().partition(|i| !i.checked);
+    let mut page = Page::new("Shopping list", Active::Shopping);
+    page.width = "form";
+    page.crumbs.push(("Library".into(), Some("/".into())));
+    page.crumbs.push(("Shopping list".into(), None));
+    page.tools = html! { (plain_search()) (new_recipe_button("/recipes/new")) };
+    page.status = Some(html! {
+        span role="status" { span data-shop-open { (counted(open.len() as i64, "item", "items")) } " to buy"
+        " \u{b7} " span data-shop-done { (counted(done.len() as i64, "item", "items")) } " checked" }
+    });
+    let body = html! {
+        header.pagehead {
+            div.ph-title {
+                span.ph-ico { (icon("shopping-cart")) }
+                div {
+                    h1 { "Shopping list" }
+                    p.muted { "Check items off as you shop." }
+                }
+            }
+            @if !items.is_empty() {
+                div.ph-actions {
+                    button.btn.ghost.js-only type="button" data-copy { (icon("copy")) span { "Copy" } }
+                    button.btn.ghost.js-only type="button" data-print { (icon("printer")) span { "Print" } }
+                }
+            }
+        }
+        (alert(error))
+        form.shop-add method="post" action="/shopping" id="add" {
+            label.sr for="shop-name" { "Add an item" }
+            input id="shop-name" name="name" required maxlength="200" autocomplete="off" placeholder="Add an item\u{2026}" value=(draft);
+            button.btn.primary type="submit" { (icon("plus")) span { "Add" } }
+        }
+        @if items.is_empty() {
+            (empty_state("Your shopping list is empty", "Add the ingredients of a recipe from its page, or type an item above.",
+                html! { a.btn href="/" { "Browse recipes" } }))
+        } @else {
+            section.shop-group aria-labelledby="shop-open-h" {
+                div.group-head { h2 id="shop-open-h" { "To buy " span.sub { "(" span data-shop-open-n { (open.len()) } ")" } } }
+                ul.shop-list id="shop-open" { @for i in &open { (shop_item(i)) } }
+                p.muted.shop-none id="shop-none" hidden[!open.is_empty()] { "Nothing left to buy." }
+            }
+            section.shop-group id="shop-done-group" aria-labelledby="shop-done-h" hidden[done.is_empty()] {
+                div.group-head {
+                    h2 id="shop-done-h" { "Checked " span.sub { "(" span data-shop-done-n { (done.len()) } ")" } }
+                    (action_form("/shopping/clear-checked", "ghost sm", "x", "Clear checked", false, None))
+                }
+                ul.shop-list.done id="shop-done" { @for i in &done { (shop_item(i)) } }
+            }
+            div.shop-foot {
+                (action_form(
+                    "/shopping/clear-all", "ghost danger sm", "trash", "Clear all", false,
+                    Some(("Clear the whole shopping list? Every item is removed, checked or not.", "Clear list")),
+                ))
             }
         }
     };
@@ -1315,6 +1688,7 @@ pub fn settings(sh: &Shell) -> Html {
         div.settings {
             nav.settings-nav aria-label="Settings sections" {
                 a href="#appearance" { (icon("palette")) "Appearance" }
+                a href="#data" { (icon("hard-drive")) "Data" }
                 a href="#nutrition-data" { (icon("database")) "Nutrition data" }
                 a href="#about" { (icon("info")) "About" }
             }
@@ -1339,6 +1713,21 @@ pub fn settings(sh: &Shell) -> Html {
                             }
                         }))
                         div.setting-save.no-js-only { button.btn.primary type="submit" { "Save appearance" } }
+                    }
+                }
+                section.card id="data" aria-labelledby="data-h" {
+                    h2 id="data-h" { "Data" }
+                    p.muted { "Recipes, ingredients, photos, the shopping list and these settings live in one database file on the server." }
+                    (setting_row("backup", "Backup", "Download a consistent copy of everything as one file.", html! {
+                        a.btn href="/settings/backup" { (icon("download")) span { "Download backup" } }
+                    }))
+                    div.restore {
+                        h3 { "Restore a backup" }
+                        ol {
+                            li { "Stop FoodPal." }
+                            li { "Replace the database file with the backup. It is the file named by " code { "FOODPAL_DB" } " (" code { "foodpal.db" } " by default). With Docker it is " code { "/data/foodpal.db" } " in the " code { "foodpal-data" } " volume." }
+                            li { "Start FoodPal again." }
+                        }
                     }
                 }
                 section.card id="nutrition-data" aria-labelledby="nutrition-data-h" {
@@ -1422,8 +1811,10 @@ mod tests {
                 all: 1,
                 favorites: 0,
                 unfiled: 0,
+                shopping: 2,
             },
             back: "/".into(),
+            sign_out: false,
         }
     }
 
@@ -1438,6 +1829,7 @@ mod tests {
             fat: 1.0,
             carbs: 1.0,
             allergens: vec!["milk"],
+            grams_per_piece: Some(50.0),
         }
     }
 
@@ -1463,11 +1855,17 @@ mod tests {
             steps: format!("{EVIL}\nsecond"),
             favorite: true,
             folder_id: Some(1),
+            description: format!("{EVIL}\nsecond line"),
+            prep_minutes: Some(5),
+            cook_minutes: None,
+            source_url: "https://example.com/a?b=\"><script>alert(1)</script>".into(),
+            photo_version: Some(3),
         };
         let item = Item {
             ingredient: ing(EVIL),
             quantity: 1.0,
             unit: "g".into(),
+            note: EVIL.into(),
         };
         assert_escaped(recipe_view(&sh, &recipe, &item), "recipe");
         let card = Card {
@@ -1501,10 +1899,13 @@ mod tests {
         let form = RecipeForm {
             title: EVIL.into(),
             steps: EVIL.into(),
+            description: EVIL.into(),
+            source_url: EVIL.into(),
             rows: vec![RowForm {
                 ingredient_id: "7".into(),
                 quantity: EVIL.into(),
                 unit: "g".into(),
+                note: EVIL.into(),
             }],
             ..RecipeForm::blank(None)
         };
@@ -1516,11 +1917,13 @@ mod tests {
                 &form,
                 &[ing(EVIL)],
                 Some(EVIL),
+                None,
             ),
             "recipe form",
         );
         let iform = IngredientForm {
             name: EVIL.into(),
+            grams_per_piece: EVIL.into(),
             ..IngredientForm::blank()
         };
         assert_escaped(
@@ -1544,7 +1947,7 @@ mod tests {
     }
 
     fn recipe_view(sh: &Shell, r: &Recipe, item: &Item) -> Html {
-        recipe(sh, r, std::slice::from_ref(item), 2, &["milk"])
+        recipe(sh, r, std::slice::from_ref(item), 2, &["milk"], None)
     }
 
     #[test]
@@ -1555,6 +1958,7 @@ mod tests {
             "New recipe",
             &RecipeForm::blank(None),
             &[ing("</script><img src=x onerror=alert(1)>")],
+            None,
             None,
         )
         .into_string();
@@ -1621,6 +2025,168 @@ mod tests {
             "sidebar entry and breadcrumb"
         );
         assert!(s.contains(r#"href="/?fav=1" aria-current="page""#));
+    }
+
+    #[test]
+    fn times_read_naturally() {
+        assert_eq!(minutes_label(0), "0 min");
+        assert_eq!(minutes_label(45), "45 min");
+        assert_eq!(minutes_label(60), "1 h");
+        assert_eq!(minutes_label(75), "1 h 15 min");
+        assert_eq!(minutes_label(1440), "24 h");
+        let label = |p, c| {
+            time_parts(p, c)
+                .into_iter()
+                .map(|(k, v)| format!("{k} {v}"))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        assert_eq!(label(Some(15), Some(30)), "Prep 15 min / Cook 30 min / Total 45 min");
+        assert_eq!(label(Some(15), None), "Prep 15 min", "no total from one part");
+        assert_eq!(label(None, Some(75)), "Cook 1 h 15 min");
+        assert_eq!(label(Some(0), Some(0)), "", "zero minutes are not shown");
+        assert_eq!(label(None, None), "");
+    }
+
+    #[test]
+    fn source_hosts_are_only_taken_from_web_addresses() {
+        let h = |u| url_host(u);
+        assert_eq!(h("https://www.Example.com/a/b?c=d#e").as_deref(), Some("www.example.com"));
+        assert_eq!(h("http://example.org").as_deref(), Some("example.org"));
+        assert_eq!(h("HTTPS://example.org:8443/x").as_deref(), Some("example.org"));
+        assert_eq!(h("https://user:pw@example.org/x").as_deref(), Some("example.org"));
+        assert_eq!(h("https://[::1]:8080/x").as_deref(), Some("::1"));
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "ftp://example.com",
+            "example.com",
+            "//example.com",
+            "https://",
+            "https:///path",
+            "https://exa mple.com",
+            "https://example.com/a b",
+            "https://exa\nmple.com",
+            "https://<script>.com",
+        ] {
+            assert_eq!(h(bad), None, "{bad:?}");
+        }
+    }
+
+    fn shop(id: i64, name: &str, qty: Option<(f64, &str)>, checked: bool) -> ShopItem {
+        ShopItem {
+            id,
+            ingredient_id: qty.map(|_| id),
+            name: name.into(),
+            quantity: qty.map(|q| q.0),
+            unit: qty.map(|q| q.1.into()),
+            checked,
+            position: id,
+        }
+    }
+
+    #[test]
+    fn shopping_list_groups_open_and_checked_items() {
+        let items = [
+            shop(1, "Flour", Some((1500.0, "g")), false),
+            shop(2, "Paper towels", None, false),
+            shop(3, "Milk", Some((2.0, "l")), true),
+        ];
+        let s = shopping_list(&sh(), &items, None, "").into_string();
+        assert!(s.contains("1.5") && s.contains(">kg<"), "1500 g is shown as 1.5 kg: {s}");
+        assert!(s.contains(r#"action="/shopping/1/check""#) && s.contains(r#"action="/shopping/3/check""#));
+        assert!(s.contains(r#"name="checked" value="1""#), "an open item is checked by posting 1");
+        assert!(s.contains(r#"name="checked" value="0""#), "a checked item is unchecked by posting 0");
+        assert!(s.contains("shop-name wide"), "an item without an amount uses the amount's room");
+        let (open, rest) = s.split_once(r#"id="shop-done""#).expect("checked group");
+        assert!(open.contains("Flour") && open.contains("Paper towels") && !open.contains("Milk"));
+        assert!(rest.contains("Milk") && !rest.contains("Flour"));
+        assert!(s.contains("data-confirm"), "Clear all asks first");
+        assert!(s.contains(r#"action="/shopping/clear-checked""#) && s.contains(r#"action="/shopping/clear-all""#));
+        assert!(s.contains(r#"maxlength="200""#), "the custom item field has the same limit as the server");
+    }
+
+    #[test]
+    fn empty_shopping_list_explains_itself_and_keeps_the_draft() {
+        let s = shopping_list(&sh(), &[], Some("Enter what you need to buy."), "<b>x</b>").into_string();
+        assert!(s.contains("Enter what you need to buy."));
+        assert!(s.contains("value=\"&lt;b&gt;x&lt;/b&gt;\""), "the draft comes back, escaped");
+        assert!(!s.contains("Clear all"), "nothing to clear");
+        assert!(s.contains("add") || s.contains("Add"), "tells how to fill the list");
+    }
+
+    #[test]
+    fn login_page_has_no_sidebar_and_escapes_next() {
+        let s = login(&Appearance::default(), Some("Wrong password"), "/a?b=\"><script>alert(1)</script>").into_string();
+        assert!(s.contains("Wrong password"));
+        assert!(s.contains(r#"type="password""#) && s.contains(r#"action="/login""#));
+        assert!(!s.contains("<script>alert(1)"), "next is escaped");
+        assert!(!s.contains("sidebar") && !s.contains("/settings"), "nothing to navigate to before signing in");
+    }
+
+    #[test]
+    fn pieces_without_a_weight_are_named_in_the_recipe() {
+        let r = Recipe {
+            id: 1,
+            title: "Omelette".into(),
+            servings: 2,
+            steps: "Whisk".into(),
+            favorite: false,
+            folder_id: None,
+            description: String::new(),
+            prep_minutes: None,
+            cook_minutes: None,
+            source_url: String::new(),
+            photo_version: None,
+        };
+        let mut egg = ing("Eggs");
+        egg.grams_per_piece = None;
+        let item = Item { ingredient: egg, quantity: 3.0, unit: "pc".into(), note: String::new() };
+        let s = recipe(&sh(), &r, &[item], 2, &[], None).into_string();
+        assert!(s.contains("Not counted"), "{s}");
+        assert!(s.contains("no piece weight set"));
+        assert!(s.contains(r#"href="/ingredients/7/edit""#), "the name links to the ingredient to fix it");
+        assert!(s.contains("Add photo") && !s.contains(r#"class="hero""#), "no photo: an add button, no hero");
+        // with a weight set the note is gone
+        let mut egg = ing("Eggs");
+        egg.grams_per_piece = Some(50.0);
+        let item = Item { ingredient: egg, quantity: 3.0, unit: "pc".into(), note: "beaten".into() };
+        let s = recipe(&sh(), &r, &[item], 2, &[], None).into_string();
+        assert!(!s.contains("Not counted"));
+        assert!(s.contains(", beaten"), "the ingredient's note follows its name");
+        // the ingredient list shows the piece weight, and only where there is one
+        let mut plain = ing("Rice");
+        plain.id = 8;
+        plain.grams_per_piece = None;
+        let s = ingredients(&sh(), &[ing("Eggs"), plain], "", None).into_string();
+        assert_eq!(s.matches("g each").count(), 1);
+        assert!(s.contains("50 g each"));
+    }
+
+    #[test]
+    fn a_photo_is_shown_with_its_version_in_the_address() {
+        let mut r = Recipe {
+            id: 4,
+            title: "Soup".into(),
+            servings: 2,
+            steps: String::new(),
+            favorite: false,
+            folder_id: None,
+            description: String::new(),
+            prep_minutes: Some(10),
+            cook_minutes: Some(20),
+            source_url: "https://www.example.com/soup".into(),
+            photo_version: Some(1700000000),
+        };
+        let s = recipe(&sh(), &r, &[], 2, &[], None).into_string();
+        assert!(s.contains(r#"src="/recipes/4/photo?v=1700000000""#));
+        assert!(s.contains("Change photo") && s.contains("Remove photo"));
+        assert!(s.contains("Total") && s.contains("30 min"));
+        assert!(s.contains(r#"rel="noopener noreferrer nofollow""#) && s.contains(r#"target="_blank""#));
+        assert!(s.contains("www.example.com"));
+        r.source_url = "javascript:alert(1)".into();
+        let s = recipe(&sh(), &r, &[], 2, &[], None).into_string();
+        assert!(!s.contains("javascript:"), "a stored address that is not http(s) is never linked");
     }
 
     #[test]

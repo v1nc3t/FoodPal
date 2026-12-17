@@ -1,6 +1,7 @@
 //! SQLite schema, model structs and queries.
 
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
+use std::path::PathBuf;
 
 /// The 14 EU allergens as (key, label); the single source of truth for storage, forms and display.
 pub const ALLERGENS: [(&str, &str); 14] = [
@@ -48,6 +49,8 @@ pub struct Ingredient {
     pub fat: f64,
     pub carbs: f64,
     pub allergens: Vec<&'static str>,
+    /// Grams in one piece (a recipe line in "pc"); None when not set, so such lines are not counted.
+    pub grams_per_piece: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +61,13 @@ pub struct Recipe {
     pub steps: String,
     pub favorite: bool,
     pub folder_id: Option<i64>,
+    pub description: String,
+    pub prep_minutes: Option<i64>,
+    pub cook_minutes: Option<i64>,
+    /// Empty, or an http(s) URL (checked when the recipe is saved).
+    pub source_url: String,
+    /// Changes whenever the photo does (it is part of the photo's URL); None without a photo.
+    pub photo_version: Option<i64>,
 }
 
 /// A folder (one level, no nesting) with the number of recipes in it.
@@ -78,12 +88,14 @@ pub enum Scope {
     Folder(i64),
 }
 
-/// Recipe counts for the sidebar.
+/// Counts for the sidebar.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Counts {
     pub all: i64,
     pub favorites: i64,
     pub unfiled: i64,
+    /// Shopping list items that are not checked off yet.
+    pub shopping: i64,
 }
 
 /// One ingredient line of a recipe, with the ingredient's nutrition attached.
@@ -92,15 +104,30 @@ pub struct Item {
     pub ingredient: Ingredient,
     pub quantity: f64,
     pub unit: String,
+    /// "chopped", "at room temperature": shown after the name; empty for none.
+    pub note: String,
 }
 
+/// An ingredient line as saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub ingredient_id: i64,
+    pub quantity: f64,
+    pub unit: String,
+    pub note: String,
+}
+
+#[derive(Debug, Default)]
 pub struct RecipeInput {
     pub title: String,
     pub servings: i64,
     pub steps: String,
     pub folder_id: Option<i64>,
-    /// (ingredient_id, quantity, unit)
-    pub items: Vec<(i64, f64, String)>,
+    pub description: String,
+    pub prep_minutes: Option<i64>,
+    pub cook_minutes: Option<i64>,
+    pub source_url: String,
+    pub items: Vec<Line>,
 }
 
 pub fn open(path: &str) -> Result<Connection> {
@@ -119,7 +146,8 @@ pub fn init(c: &Connection) -> Result<()> {
              protein REAL NOT NULL DEFAULT 0,
              fat REAL NOT NULL DEFAULT 0,
              carbs REAL NOT NULL DEFAULT 0,
-             allergens TEXT NOT NULL DEFAULT ''
+             allergens TEXT NOT NULL DEFAULT '',
+             grams_per_piece REAL
          );
          CREATE TABLE IF NOT EXISTS folder (
              id INTEGER PRIMARY KEY,
@@ -131,44 +159,72 @@ pub fn init(c: &Connection) -> Result<()> {
              servings INTEGER NOT NULL CHECK (servings >= 1),
              steps TEXT NOT NULL DEFAULT '',
              favorite INTEGER NOT NULL DEFAULT 0,
-             folder_id INTEGER REFERENCES folder(id) ON DELETE SET NULL
+             folder_id INTEGER REFERENCES folder(id) ON DELETE SET NULL,
+             description TEXT NOT NULL DEFAULT '',
+             prep_minutes INTEGER,
+             cook_minutes INTEGER,
+             source_url TEXT NOT NULL DEFAULT ''
          );
          CREATE TABLE IF NOT EXISTS recipe_ingredient (
              recipe_id INTEGER NOT NULL REFERENCES recipe(id) ON DELETE CASCADE,
              ingredient_id INTEGER NOT NULL REFERENCES ingredient(id) ON DELETE RESTRICT,
              quantity REAL NOT NULL,
              unit TEXT NOT NULL,
+             position INTEGER NOT NULL,
+             note TEXT NOT NULL DEFAULT ''
+         );
+         CREATE TABLE IF NOT EXISTS recipe_photo (
+             recipe_id INTEGER PRIMARY KEY REFERENCES recipe(id) ON DELETE CASCADE,
+             mime TEXT NOT NULL,
+             data BLOB NOT NULL,
+             version INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS shopping_item (
+             id INTEGER PRIMARY KEY,
+             ingredient_id INTEGER REFERENCES ingredient(id) ON DELETE SET NULL,
+             name TEXT NOT NULL,
+             quantity REAL,
+             unit TEXT,
+             checked INTEGER NOT NULL DEFAULT 0,
              position INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )?;
-    // Databases from before allergens existed keep their old table (CREATE IF NOT EXISTS), so add the column.
-    let has_column: i64 = c.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('ingredient') WHERE name = 'allergens'",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_column == 0 {
-        c.execute(
-            "ALTER TABLE ingredient ADD COLUMN allergens TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-    // The same for folders: recipes from before they existed are unfiled (folder_id NULL).
-    let has_folder: i64 = c.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('recipe') WHERE name = 'folder_id'",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_folder == 0 {
-        c.execute("ALTER TABLE recipe ADD COLUMN folder_id INTEGER REFERENCES folder(id) ON DELETE SET NULL", [])?;
-    }
-    c.execute(
-        "CREATE INDEX IF NOT EXISTS recipe_folder ON recipe(folder_id)",
-        [],
+    // Databases from before a column existed keep their old table (CREATE IF NOT EXISTS), so add what is missing.
+    // Allergens, then folders: recipes from before they existed are unfiled (folder_id NULL).
+    add_column(c, "ingredient", "allergens", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "recipe", "folder_id", "INTEGER REFERENCES folder(id) ON DELETE SET NULL")?;
+    // Recipe details, ingredient notes and piece weights.
+    add_column(c, "recipe", "description", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "recipe", "prep_minutes", "INTEGER")?;
+    add_column(c, "recipe", "cook_minutes", "INTEGER")?;
+    add_column(c, "recipe", "source_url", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "recipe_ingredient", "note", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "ingredient", "grams_per_piece", "REAL")?;
+    c.execute_batch(
+        "CREATE INDEX IF NOT EXISTS recipe_folder ON recipe(folder_id);
+         CREATE INDEX IF NOT EXISTS recipe_line_recipe ON recipe_ingredient(recipe_id);
+         CREATE INDEX IF NOT EXISTS shopping_ingredient ON shopping_item(ingredient_id);",
     )?;
     // Nutrition lookups need no key any more: drop one saved by an earlier version so no stale secret stays in the file.
     delete_setting(c, OLD_KEY_SETTING)?;
+    Ok(())
+}
+
+/// Adds `column` to `table` unless the table already has it. Idempotent, so it can run on every start.
+fn add_column(c: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let has: i64 = c.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        [table, column],
+        |r| r.get(0),
+    )?;
+    if has == 0 {
+        // The names are literals in `init`, never user input.
+        c.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -187,6 +243,8 @@ fn like(q: &str) -> String {
     format!("%{q}%")
 }
 
+const INGREDIENT_COLS: &str = "i.id, i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens, i.grams_per_piece";
+
 fn ingredient_row(r: &Row) -> Result<Ingredient> {
     Ok(Ingredient {
         id: r.get(0)?,
@@ -196,21 +254,22 @@ fn ingredient_row(r: &Row) -> Result<Ingredient> {
         fat: r.get(4)?,
         carbs: r.get(5)?,
         allergens: known_allergens(r.get::<_, String>(6)?.split(',')),
+        grams_per_piece: r.get(7)?,
     })
 }
 
 pub fn ingredients(c: &Connection, q: &str) -> Result<Vec<Ingredient>> {
-    c.prepare(
-        "SELECT id, name, kcal, protein, fat, carbs, allergens FROM ingredient
-         WHERE name LIKE ?1 ESCAPE '\\' ORDER BY name COLLATE NOCASE",
-    )?
+    c.prepare(&format!(
+        "SELECT {INGREDIENT_COLS} FROM ingredient i
+         WHERE i.name LIKE ?1 ESCAPE '\\' ORDER BY i.name COLLATE NOCASE"
+    ))?
     .query_map([like(q)], ingredient_row)?
     .collect()
 }
 
 pub fn ingredient(c: &Connection, id: i64) -> Result<Option<Ingredient>> {
     c.query_row(
-        "SELECT id, name, kcal, protein, fat, carbs, allergens FROM ingredient WHERE id = ?1",
+        &format!("SELECT {INGREDIENT_COLS} FROM ingredient i WHERE i.id = ?1"),
         [id],
         ingredient_row,
     )
@@ -222,15 +281,15 @@ pub fn save_ingredient(c: &Connection, id: Option<i64>, i: &Ingredient) -> Resul
     match id {
         Some(id) => {
             c.execute(
-                "UPDATE ingredient SET name = ?1, kcal = ?2, protein = ?3, fat = ?4, carbs = ?5, allergens = ?6 WHERE id = ?7",
-                params![i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens.join(","), id],
+                "UPDATE ingredient SET name = ?1, kcal = ?2, protein = ?3, fat = ?4, carbs = ?5, allergens = ?6, grams_per_piece = ?7 WHERE id = ?8",
+                params![i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens.join(","), i.grams_per_piece, id],
             )?;
             Ok(id)
         }
         None => {
             c.execute(
-                "INSERT INTO ingredient (name, kcal, protein, fat, carbs, allergens) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens.join(",")],
+                "INSERT INTO ingredient (name, kcal, protein, fat, carbs, allergens, grams_per_piece) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens.join(","), i.grams_per_piece],
             )?;
             Ok(c.last_insert_rowid())
         }
@@ -249,12 +308,17 @@ pub fn recipes_using(c: &Connection, id: i64) -> Result<Vec<String>> {
 
 /// Deletes the ingredient. If recipes still use it (ON DELETE RESTRICT) nothing is
 /// deleted and their titles are returned; an empty Vec means it was deleted.
+/// Shopping list items keep their name (ON DELETE SET NULL).
 pub fn delete_ingredient(c: &Connection, id: i64) -> Result<Vec<String>> {
     match c.execute("DELETE FROM ingredient WHERE id = ?1", [id]) {
         Err(e) if is_constraint(&e) => recipes_using(c, id),
         r => r.map(|_| Vec::new()),
     }
 }
+
+/// Columns of a recipe row, table aliased `r`; the photo's version comes from the photo table.
+const RECIPE_COLS: &str = "r.id, r.title, r.servings, r.steps, r.favorite, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url,
+    (SELECT p.version FROM recipe_photo p WHERE p.recipe_id = r.id)";
 
 fn recipe_row(r: &Row) -> Result<Recipe> {
     Ok(Recipe {
@@ -264,20 +328,28 @@ fn recipe_row(r: &Row) -> Result<Recipe> {
         steps: r.get(3)?,
         favorite: r.get(4)?,
         folder_id: r.get(5)?,
+        description: r.get(6)?,
+        prep_minutes: r.get(7)?,
+        cook_minutes: r.get(8)?,
+        source_url: r.get(9)?,
+        photo_version: r.get(10)?,
     })
 }
 
-/// Recipes in `scope` whose title contains `q`: favorites first, then alphabetical.
+/// Recipes in `scope` whose title, description or any ingredient name contains `q`: favorites first, then alphabetical.
 pub fn recipes(c: &Connection, q: &str, scope: Scope) -> Result<Vec<Recipe>> {
     let (clause, folder) = match scope {
         Scope::All => ("", None),
-        Scope::Favorites => (" AND favorite = 1", None),
-        Scope::Unfiled => (" AND folder_id IS NULL", None),
-        Scope::Folder(id) => (" AND folder_id = ?2", Some(id)),
+        Scope::Favorites => (" AND r.favorite = 1", None),
+        Scope::Unfiled => (" AND r.folder_id IS NULL", None),
+        Scope::Folder(id) => (" AND r.folder_id = ?2", Some(id)),
     };
     let mut st = c.prepare(&format!(
-        "SELECT id, title, servings, steps, favorite, folder_id FROM recipe
-         WHERE title LIKE ?1 ESCAPE '\\'{clause} ORDER BY favorite DESC, title COLLATE NOCASE"
+        "SELECT {RECIPE_COLS} FROM recipe r
+         WHERE (r.title LIKE ?1 ESCAPE '\\' OR r.description LIKE ?1 ESCAPE '\\' OR EXISTS (
+                SELECT 1 FROM recipe_ingredient ri JOIN ingredient i ON i.id = ri.ingredient_id
+                WHERE ri.recipe_id = r.id AND i.name LIKE ?1 ESCAPE '\\')){clause}
+         ORDER BY r.favorite DESC, r.title COLLATE NOCASE"
     ))?;
     match folder {
         Some(id) => st.query_map(params![like(q), id], recipe_row)?.collect(),
@@ -287,7 +359,7 @@ pub fn recipes(c: &Connection, q: &str, scope: Scope) -> Result<Vec<Recipe>> {
 
 pub fn recipe(c: &Connection, id: i64) -> Result<Option<Recipe>> {
     c.query_row(
-        "SELECT id, title, servings, steps, favorite, folder_id FROM recipe WHERE id = ?1",
+        &format!("SELECT {RECIPE_COLS} FROM recipe r WHERE r.id = ?1"),
         [id],
         recipe_row,
     )
@@ -295,46 +367,49 @@ pub fn recipe(c: &Connection, id: i64) -> Result<Option<Recipe>> {
 }
 
 pub fn items(c: &Connection, recipe_id: i64) -> Result<Vec<Item>> {
-    c.prepare(
-        "SELECT i.id, i.name, i.kcal, i.protein, i.fat, i.carbs, i.allergens, ri.quantity, ri.unit
+    c.prepare(&format!(
+        "SELECT {INGREDIENT_COLS}, ri.quantity, ri.unit, ri.note
          FROM recipe_ingredient ri JOIN ingredient i ON i.id = ri.ingredient_id
-         WHERE ri.recipe_id = ?1 ORDER BY ri.position",
-    )?
+         WHERE ri.recipe_id = ?1 ORDER BY ri.position"
+    ))?
     .query_map([recipe_id], |r| {
         Ok(Item {
             ingredient: ingredient_row(r)?,
-            quantity: r.get(7)?,
-            unit: r.get(8)?,
+            quantity: r.get(8)?,
+            unit: r.get(9)?,
+            note: r.get(10)?,
         })
     })?
     .collect()
 }
 
-/// Insert (id = None) or replace all fields and ingredient lines of an existing recipe.
+/// Insert (id = None) or replace all fields and ingredient lines of an existing recipe. The photo is left alone.
 pub fn save_recipe(c: &Connection, id: Option<i64>, r: &RecipeInput) -> Result<i64> {
     let tx = c.unchecked_transaction()?;
     let id = match id {
         Some(id) => {
             tx.execute(
-                "UPDATE recipe SET title = ?1, servings = ?2, steps = ?3, folder_id = ?4 WHERE id = ?5",
-                params![r.title, r.servings, r.steps, r.folder_id, id],
+                "UPDATE recipe SET title = ?1, servings = ?2, steps = ?3, folder_id = ?4,
+                     description = ?5, prep_minutes = ?6, cook_minutes = ?7, source_url = ?8 WHERE id = ?9",
+                params![r.title, r.servings, r.steps, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url, id],
             )?;
             tx.execute("DELETE FROM recipe_ingredient WHERE recipe_id = ?1", [id])?;
             id
         }
         None => {
             tx.execute(
-                "INSERT INTO recipe (title, servings, steps, folder_id) VALUES (?1, ?2, ?3, ?4)",
-                params![r.title, r.servings, r.steps, r.folder_id],
+                "INSERT INTO recipe (title, servings, steps, folder_id, description, prep_minutes, cook_minutes, source_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![r.title, r.servings, r.steps, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url],
             )?;
             tx.last_insert_rowid()
         }
     };
-    for (pos, (ingredient_id, quantity, unit)) in r.items.iter().enumerate() {
+    for (pos, l) in r.items.iter().enumerate() {
         tx.execute(
-            "INSERT INTO recipe_ingredient (recipe_id, ingredient_id, quantity, unit, position)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, ingredient_id, quantity, unit, pos as i64],
+            "INSERT INTO recipe_ingredient (recipe_id, ingredient_id, quantity, unit, position, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, l.ingredient_id, l.quantity, l.unit, pos as i64, l.note],
         )?;
     }
     tx.commit()?;
@@ -363,11 +438,12 @@ pub fn move_recipe(c: &Connection, id: i64, folder_id: Option<i64>) -> Result<bo
     )? > 0)
 }
 
-/// Copies a recipe (same folder) as "Copy of <title>" (not a favorite). None if it does not exist.
+/// Copies a recipe (same folder, details, notes and photo) as "Copy of <title>" (not a favorite). None if it does not exist.
 pub fn clone_recipe(c: &Connection, id: i64) -> Result<Option<i64>> {
     let tx = c.unchecked_transaction()?;
     let copied = tx.execute(
-        "INSERT INTO recipe (title, servings, steps, folder_id) SELECT 'Copy of ' || title, servings, steps, folder_id FROM recipe WHERE id = ?1",
+        "INSERT INTO recipe (title, servings, steps, folder_id, description, prep_minutes, cook_minutes, source_url)
+         SELECT 'Copy of ' || title, servings, steps, folder_id, description, prep_minutes, cook_minutes, source_url FROM recipe WHERE id = ?1",
         [id],
     )?;
     if copied == 0 {
@@ -375,12 +451,227 @@ pub fn clone_recipe(c: &Connection, id: i64) -> Result<Option<i64>> {
     }
     let new_id = tx.last_insert_rowid();
     tx.execute(
-        "INSERT INTO recipe_ingredient (recipe_id, ingredient_id, quantity, unit, position)
-         SELECT ?1, ingredient_id, quantity, unit, position FROM recipe_ingredient WHERE recipe_id = ?2",
+        "INSERT INTO recipe_ingredient (recipe_id, ingredient_id, quantity, unit, position, note)
+         SELECT ?1, ingredient_id, quantity, unit, position, note FROM recipe_ingredient WHERE recipe_id = ?2",
+        [new_id, id],
+    )?;
+    tx.execute(
+        &format!("INSERT INTO recipe_photo (recipe_id, mime, data, version) SELECT ?1, mime, data, {NEW_VERSION} FROM recipe_photo WHERE recipe_id = ?2"),
         [new_id, id],
     )?;
     tx.commit()?;
     Ok(Some(new_id))
+}
+
+// ---------- photos ----------
+
+/// SQL for the version of a photo being written: the clock, but always above the version the photo has now (`version` is the
+/// existing row's, or 0), so a replaced photo never reuses a URL that a browser has cached for a year.
+const NEW_VERSION: &str = "MAX(CAST(strftime('%s', 'now') AS INTEGER), COALESCE(version, 0) + 1)";
+
+/// The stored photo's (mime type, bytes).
+pub fn photo(c: &Connection, recipe_id: i64) -> Result<Option<(String, Vec<u8>)>> {
+    c.query_row(
+        "SELECT mime, data FROM recipe_photo WHERE recipe_id = ?1",
+        [recipe_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+/// Stores or replaces the recipe's photo. Returns false if the recipe does not exist.
+pub fn set_photo(c: &Connection, recipe_id: i64, mime: &str, data: &[u8]) -> Result<bool> {
+    let tx = c.unchecked_transaction()?;
+    let exists = tx
+        .query_row("SELECT 1 FROM recipe WHERE id = ?1", [recipe_id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Ok(false);
+    }
+    let old: i64 = tx
+        .query_row(
+            "SELECT version FROM recipe_photo WHERE recipe_id = ?1",
+            [recipe_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    tx.execute(
+        "INSERT INTO recipe_photo (recipe_id, mime, data, version)
+         VALUES (?1, ?2, ?3, MAX(CAST(strftime('%s', 'now') AS INTEGER), ?4 + 1))
+         ON CONFLICT(recipe_id) DO UPDATE SET mime = excluded.mime, data = excluded.data, version = excluded.version",
+        params![recipe_id, mime, data, old],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn delete_photo(c: &Connection, recipe_id: i64) -> Result<()> {
+    c.execute("DELETE FROM recipe_photo WHERE recipe_id = ?1", [recipe_id])?;
+    Ok(())
+}
+
+// ---------- shopping list ----------
+
+/// One entry of the shopping list. `name` is a copy taken when the item was added, so the item outlives its ingredient.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShopItem {
+    pub id: i64,
+    pub ingredient_id: Option<i64>,
+    pub name: String,
+    /// None for items typed in by hand. Stored in g or ml where the unit is a mass or a volume, see `shopping`.
+    pub quantity: Option<f64>,
+    pub unit: Option<String>,
+    pub checked: bool,
+    pub position: i64,
+}
+
+/// What a recipe asks for, already scaled to the servings being shopped for.
+pub struct ShopLine {
+    pub ingredient_id: i64,
+    pub name: String,
+    pub quantity: f64,
+    pub unit: String,
+}
+
+/// All items, open ones first, each group in the order they were added.
+pub fn shopping_items(c: &Connection) -> Result<Vec<ShopItem>> {
+    c.prepare(
+        "SELECT id, ingredient_id, name, quantity, unit, checked, position FROM shopping_item
+         ORDER BY checked, position, id",
+    )?
+    .query_map([], |r| {
+        Ok(ShopItem {
+            id: r.get(0)?,
+            ingredient_id: r.get(1)?,
+            name: r.get(2)?,
+            quantity: r.get(3)?,
+            unit: r.get(4)?,
+            checked: r.get(5)?,
+            position: r.get(6)?,
+        })
+    })?
+    .collect()
+}
+
+fn next_position(c: &Connection) -> Result<i64> {
+    c.query_row(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM shopping_item",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Adds the lines to the list. A line joins an open (unchecked) item of the same ingredient when the units can be added up
+/// (see `shopping::to_base`); otherwise it becomes a new item. Checked items are never touched: they are already bought.
+pub fn add_to_shopping(c: &Connection, lines: &[ShopLine]) -> Result<()> {
+    let tx = c.unchecked_transaction()?;
+    for l in lines {
+        let (quantity, unit) = crate::shopping::to_base(l.quantity, &l.unit);
+        let open: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM shopping_item WHERE ingredient_id = ?1 AND unit = ?2 AND checked = 0 ORDER BY position LIMIT 1",
+                params![l.ingredient_id, unit],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match open {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE shopping_item SET quantity = COALESCE(quantity, 0) + ?1 WHERE id = ?2",
+                    params![quantity, id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO shopping_item (ingredient_id, name, quantity, unit, position) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![l.ingredient_id, l.name, quantity, unit, next_position(&tx)?],
+                )?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+/// An item typed in by hand: no ingredient, no quantity.
+pub fn add_custom_shopping_item(c: &Connection, name: &str) -> Result<i64> {
+    c.execute(
+        "INSERT INTO shopping_item (name, position) VALUES (?1, ?2)",
+        params![name, next_position(c)?],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Returns false if there is no such item.
+pub fn set_shopping_checked(c: &Connection, id: i64, checked: bool) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE shopping_item SET checked = ?1 WHERE id = ?2",
+        params![checked, id],
+    )? > 0)
+}
+
+pub fn delete_shopping_item(c: &Connection, id: i64) -> Result<()> {
+    c.execute("DELETE FROM shopping_item WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+pub fn clear_shopping(c: &Connection, only_checked: bool) -> Result<()> {
+    c.execute(
+        if only_checked {
+            "DELETE FROM shopping_item WHERE checked = 1"
+        } else {
+            "DELETE FROM shopping_item"
+        },
+        [],
+    )?;
+    Ok(())
+}
+
+// ---------- backup ----------
+
+/// A consistent copy of the whole database in a private temp directory. Dropping it deletes the directory,
+/// so the copy goes away on the success path, on an error and when the response is cancelled.
+pub struct Snapshot {
+    dir: PathBuf,
+    pub path: PathBuf,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `VACUUM INTO` a new file: unlike copying the file it is consistent even while the database is being written to.
+pub fn snapshot(c: &Connection) -> std::io::Result<Snapshot> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "foodpal-backup-{}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700); // the copy holds everything: only this user may look
+    builder.create(&dir)?;
+    let snap = Snapshot { path: dir.join("foodpal-backup.db"), dir };
+    let path = snap
+        .path
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("temp path is not UTF-8"))?;
+    c.execute("VACUUM INTO ?1", [path])
+        .map_err(std::io::Error::other)?;
+    Ok(snap)
+}
+
+/// Today's date (UTC) as "YYYY-MM-DD", for the backup's file name.
+pub fn today(c: &Connection) -> Result<String> {
+    c.query_row("SELECT date('now')", [], |r| r.get(0))
 }
 
 // ---------- folders ----------
@@ -432,9 +723,17 @@ pub fn delete_folder(c: &Connection, id: i64) -> Result<()> {
 
 pub fn counts(c: &Connection) -> Result<Counts> {
     c.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(favorite), 0), COALESCE(SUM(folder_id IS NULL), 0) FROM recipe",
+        "SELECT COUNT(*), COALESCE(SUM(favorite), 0), COALESCE(SUM(folder_id IS NULL), 0),
+                (SELECT COUNT(*) FROM shopping_item WHERE checked = 0) FROM recipe",
         [],
-        |r| Ok(Counts { all: r.get(0)?, favorites: r.get(1)?, unfiled: r.get(2)? }),
+        |r| {
+            Ok(Counts {
+                all: r.get(0)?,
+                favorites: r.get(1)?,
+                unfiled: r.get(2)?,
+                shopping: r.get(3)?,
+            })
+        },
     )
 }
 
@@ -477,6 +776,16 @@ mod tests {
             fat: 1.0,
             carbs: 76.0,
             allergens: vec!["gluten"],
+            grams_per_piece: None,
+        }
+    }
+
+    fn line(ingredient_id: i64, quantity: f64, unit: &str) -> Line {
+        Line {
+            ingredient_id,
+            quantity,
+            unit: unit.into(),
+            note: String::new(),
         }
     }
 
@@ -485,8 +794,8 @@ mod tests {
             title: "Cake".into(),
             servings: 4,
             steps: "Mix\nBake".into(),
-            folder_id: None,
-            items: vec![(ingredient_id, 200.0, "g".into())],
+            items: vec![line(ingredient_id, 200.0, "g")],
+            ..Default::default()
         }
     }
 
@@ -630,7 +939,7 @@ mod tests {
         save_ingredient(&c, Some(milk_id), &milk).unwrap();
 
         let both = RecipeInput {
-            items: vec![(flour_id, 1.0, "g".into()), (milk_id, 1.0, "g".into())],
+            items: vec![line(flour_id, 1.0, "g"), line(milk_id, 1.0, "g")],
             ..cake(flour_id)
         };
         let id = save_recipe(&c, None, &both).unwrap();
@@ -718,7 +1027,8 @@ mod tests {
             Counts {
                 all: 1,
                 favorites: 1,
-                unfiled: 1
+                unfiled: 1,
+                shopping: 0
             }
         );
 
@@ -794,7 +1104,8 @@ mod tests {
             Counts {
                 all: 4,
                 favorites: 0,
-                unfiled: 3
+                unfiled: 3,
+                shopping: 0
             }
         );
     }
@@ -859,8 +1170,356 @@ mod tests {
             Counts {
                 all: 4,
                 favorites: 2,
-                unfiled: 2
+                unfiled: 2,
+                shopping: 0
             }
         );
     }
+
+    fn ingredient_named(c: &Connection, name: &str) -> i64 {
+        save_ingredient(
+            c,
+            None,
+            &Ingredient {
+                name: name.into(),
+                ..flour()
+            },
+        )
+        .unwrap()
+    }
+
+    fn table_columns(c: &Connection, table: &str) -> Vec<String> {
+        c.prepare("SELECT name FROM pragma_table_info(?1)")
+            .unwrap()
+            .query_map([table], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn old_database_gets_detail_note_and_piece_columns() {
+        // The schema of the version with folders but without details, notes, piece weights, photos and the shopping list.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE ingredient (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kcal REAL NOT NULL DEFAULT 0,
+                 protein REAL NOT NULL DEFAULT 0, fat REAL NOT NULL DEFAULT 0, carbs REAL NOT NULL DEFAULT 0, allergens TEXT NOT NULL DEFAULT '');
+             CREATE TABLE folder (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+             CREATE TABLE recipe (id INTEGER PRIMARY KEY, title TEXT NOT NULL, servings INTEGER NOT NULL CHECK (servings >= 1),
+                 steps TEXT NOT NULL DEFAULT '', favorite INTEGER NOT NULL DEFAULT 0, folder_id INTEGER REFERENCES folder(id) ON DELETE SET NULL);
+             CREATE TABLE recipe_ingredient (recipe_id INTEGER NOT NULL REFERENCES recipe(id) ON DELETE CASCADE,
+                 ingredient_id INTEGER NOT NULL REFERENCES ingredient(id) ON DELETE RESTRICT, quantity REAL NOT NULL, unit TEXT NOT NULL, position INTEGER NOT NULL);
+             CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO ingredient (name, kcal) VALUES ('Old egg', 143);
+             INSERT INTO recipe (title, servings, steps) VALUES ('Old omelette', 2, 'Whisk');
+             INSERT INTO recipe_ingredient VALUES (1, 1, 3, 'pc', 0);",
+        )
+        .unwrap();
+        init(&c).unwrap();
+        init(&c).unwrap(); // idempotent
+
+        for (table, column) in [
+            ("recipe", "description"),
+            ("recipe", "prep_minutes"),
+            ("recipe", "cook_minutes"),
+            ("recipe", "source_url"),
+            ("recipe_ingredient", "note"),
+            ("ingredient", "grams_per_piece"),
+        ] {
+            let n = table_columns(&c, table).iter().filter(|x| *x == column).count();
+            assert_eq!(n, 1, "{table}.{column}");
+        }
+        // Old rows keep their data and get the defaults.
+        let r = recipe(&c, 1).unwrap().unwrap();
+        assert_eq!((r.title.as_str(), r.steps.as_str(), r.description.as_str()), ("Old omelette", "Whisk", ""));
+        assert_eq!((r.prep_minutes, r.cook_minutes, r.photo_version), (None, None, None));
+        assert_eq!(r.source_url, "");
+        let its = items(&c, 1).unwrap();
+        assert_eq!((its[0].quantity, its[0].unit.as_str(), its[0].note.as_str()), (3.0, "pc", ""));
+        assert_eq!(its[0].ingredient.grams_per_piece, None);
+        assert_eq!(counts(&c).unwrap().shopping, 0);
+        // The migrated tables take the new fields, and the new tables work.
+        c.execute("UPDATE ingredient SET grams_per_piece = 50 WHERE id = 1", []).unwrap();
+        assert_eq!(ingredient(&c, 1).unwrap().unwrap().grams_per_piece, Some(50.0));
+        assert!(set_photo(&c, 1, "image/png", b"x").unwrap());
+        add_custom_shopping_item(&c, "Salt").unwrap();
+        assert_eq!(shopping_items(&c).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recipe_details_and_notes_round_trip() {
+        let c = mem();
+        let flour_id = ingredient_named(&c, "Flour");
+        let input = RecipeInput {
+            description: "A plain cake.\nGood with tea.".into(),
+            prep_minutes: Some(15),
+            cook_minutes: Some(45),
+            source_url: "https://example.com/cake".into(),
+            items: vec![Line {
+                note: "sifted".into(),
+                ..line(flour_id, 200.0, "g")
+            }],
+            ..cake(flour_id)
+        };
+        let id = save_recipe(&c, None, &input).unwrap();
+        let r = recipe(&c, id).unwrap().unwrap();
+        assert_eq!(r.description, "A plain cake.\nGood with tea.");
+        assert_eq!((r.prep_minutes, r.cook_minutes), (Some(15), Some(45)));
+        assert_eq!(r.source_url, "https://example.com/cake");
+        assert_eq!(items(&c, id).unwrap()[0].note, "sifted");
+
+        // Saving again replaces the details and can clear them.
+        let cleared = RecipeInput { items: vec![line(flour_id, 1.0, "g")], ..cake(flour_id) };
+        save_recipe(&c, Some(id), &cleared).unwrap();
+        let r = recipe(&c, id).unwrap().unwrap();
+        assert_eq!((r.description.as_str(), r.prep_minutes, r.cook_minutes, r.source_url.as_str()), ("", None, None, ""));
+        assert_eq!(items(&c, id).unwrap()[0].note, "");
+    }
+
+    #[test]
+    fn recipe_search_matches_title_description_and_ingredient_names() {
+        let c = mem();
+        let (egg, milk) = (ingredient_named(&c, "Free-range Eggs"), ingredient_named(&c, "Oat milk"));
+        let mk = |title: &str, description: &str, ids: &[i64]| {
+            save_recipe(
+                &c,
+                None,
+                &RecipeInput {
+                    title: title.into(),
+                    description: description.into(),
+                    items: ids.iter().map(|id| line(*id, 1.0, "pc")).collect(),
+                    ..cake(egg)
+                },
+            )
+            .unwrap()
+        };
+        mk("Omelette", "Quick breakfast", &[egg]);
+        mk("Porridge", "Warm and creamy", &[milk]);
+        mk("Pudding", "Uses EGGS and milk", &[]);
+        mk("Empty", "", &[]);
+        let found = |q: &str| -> Vec<String> {
+            recipes(&c, q, Scope::All).unwrap().into_iter().map(|r| r.title).collect()
+        };
+        assert_eq!(found("egg"), ["Omelette", "Pudding"]); // ingredient name, then description (case-insensitive)
+        assert_eq!(found("OAT"), ["Porridge"]);
+        assert_eq!(found("creamy"), ["Porridge"]);
+        assert_eq!(found("porr"), ["Porridge"]);
+        assert_eq!(found("").len(), 4);
+        assert!(found("%").is_empty(), "wildcards stay literal");
+        assert!(found("_").is_empty());
+        assert!(found("salmon").is_empty());
+        // Still limited by the scope, and a recipe using the ingredient twice is listed once.
+        mk("Double", "", &[egg, egg]);
+        assert_eq!(found("eggs"), ["Double", "Omelette", "Pudding"]);
+        let f = create_folder(&c, "Eggs").unwrap();
+        assert!(recipes(&c, "egg", Scope::Folder(f)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn photos_replace_delete_and_cascade() {
+        let c = mem();
+        let flour_id = ingredient_named(&c, "Flour");
+        let id = save_recipe(&c, None, &cake(flour_id)).unwrap();
+        assert_eq!(recipe(&c, id).unwrap().unwrap().photo_version, None);
+        assert!(photo(&c, id).unwrap().is_none());
+        assert!(!set_photo(&c, 999, "image/png", b"x").unwrap(), "no recipe, no photo");
+
+        assert!(set_photo(&c, id, "image/png", b"one").unwrap());
+        let v1 = recipe(&c, id).unwrap().unwrap().photo_version.unwrap();
+        assert_eq!(photo(&c, id).unwrap(), Some(("image/png".to_string(), b"one".to_vec())));
+        assert!(set_photo(&c, id, "image/jpeg", b"two").unwrap());
+        let v2 = recipe(&c, id).unwrap().unwrap().photo_version.unwrap();
+        assert!(v2 > v1, "{v2} > {v1}: a changed photo gets a new URL");
+        assert_eq!(photo(&c, id).unwrap(), Some(("image/jpeg".to_string(), b"two".to_vec())));
+        // Saving the recipe does not touch the photo.
+        save_recipe(&c, Some(id), &cake(flour_id)).unwrap();
+        assert_eq!(recipe(&c, id).unwrap().unwrap().photo_version, Some(v2));
+        // Removing it is idempotent, and a photo added afterwards is a fresh row with a time-based version.
+        delete_photo(&c, id).unwrap();
+        delete_photo(&c, id).unwrap();
+        assert!(photo(&c, id).unwrap().is_none());
+        assert!(set_photo(&c, id, "image/webp", b"three").unwrap());
+        assert!(recipe(&c, id).unwrap().unwrap().photo_version.unwrap() > 0);
+
+        delete_recipe(&c, id).unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM recipe_photo", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "the photo goes with the recipe");
+    }
+
+    #[test]
+    fn clone_copies_details_notes_and_photo() {
+        let c = mem();
+        let flour_id = ingredient_named(&c, "Flour");
+        let id = save_recipe(
+            &c,
+            None,
+            &RecipeInput {
+                description: "Moist.".into(),
+                prep_minutes: Some(10),
+                cook_minutes: None,
+                source_url: "http://example.org/x".into(),
+                items: vec![Line { note: "sifted".into(), ..line(flour_id, 5.0, "g") }],
+                ..cake(flour_id)
+            },
+        )
+        .unwrap();
+        set_photo(&c, id, "image/png", b"png bytes").unwrap();
+        let copy = clone_recipe(&c, id).unwrap().unwrap();
+        let (a, b) = (recipe(&c, id).unwrap().unwrap(), recipe(&c, copy).unwrap().unwrap());
+        assert_eq!(b.title, "Copy of Cake");
+        assert_eq!(
+            (b.description.as_str(), b.prep_minutes, b.cook_minutes, b.source_url.as_str()),
+            ("Moist.", Some(10), None, "http://example.org/x")
+        );
+        assert_eq!(items(&c, copy).unwrap()[0].note, "sifted");
+        assert_eq!(photo(&c, copy).unwrap(), Some(("image/png".to_string(), b"png bytes".to_vec())));
+        assert!(b.photo_version.is_some());
+        // The two photos are independent from now on.
+        set_photo(&c, copy, "image/png", b"other").unwrap();
+        assert_eq!(photo(&c, id).unwrap().unwrap().1, b"png bytes");
+        assert_eq!(a.photo_version, recipe(&c, id).unwrap().unwrap().photo_version);
+        // A recipe without a photo clones without one.
+        delete_photo(&c, id).unwrap();
+        let bare = clone_recipe(&c, id).unwrap().unwrap();
+        assert!(photo(&c, bare).unwrap().is_none());
+    }
+
+    #[test]
+    fn piece_weight_round_trips() {
+        let c = mem();
+        let id = save_ingredient(&c, None, &Ingredient { name: "Egg".into(), grams_per_piece: Some(50.0), ..flour() }).unwrap();
+        assert_eq!(ingredient(&c, id).unwrap().unwrap().grams_per_piece, Some(50.0));
+        save_ingredient(&c, Some(id), &Ingredient { name: "Egg".into(), grams_per_piece: None, ..flour() }).unwrap();
+        assert_eq!(ingredients(&c, "egg").unwrap()[0].grams_per_piece, None);
+    }
+
+    fn shop(c: &Connection, ingredient_id: i64, name: &str, quantity: f64, unit: &str) {
+        add_to_shopping(
+            c,
+            &[ShopLine { ingredient_id, name: name.into(), quantity, unit: unit.into() }],
+        )
+        .unwrap();
+    }
+
+    /// (name, quantity, unit, checked) of every item, in list order.
+    fn list(c: &Connection) -> Vec<(String, Option<f64>, Option<String>, bool)> {
+        shopping_items(c).unwrap().into_iter().map(|i| (i.name, i.quantity, i.unit, i.checked)).collect()
+    }
+
+    #[test]
+    fn shopping_merges_masses_and_volumes() {
+        let c = mem();
+        let (flour_id, milk_id) = (ingredient_named(&c, "Flour"), ingredient_named(&c, "Milk"));
+        shop(&c, flour_id, "Flour", 500.0, "g");
+        shop(&c, flour_id, "Flour", 1.0, "kg"); // g + kg: one item, stored in g
+        shop(&c, milk_id, "Milk", 200.0, "ml");
+        shop(&c, milk_id, "Milk", 1.5, "l"); // ml + l: one item, stored in ml
+        assert_eq!(
+            list(&c),
+            [
+                ("Flour".to_string(), Some(1500.0), Some("g".to_string()), false),
+                ("Milk".to_string(), Some(1700.0), Some("ml".to_string()), false),
+            ]
+        );
+        assert_eq!(counts(&c).unwrap().shopping, 2);
+    }
+
+    #[test]
+    fn shopping_merges_other_units_only_when_equal() {
+        let c = mem();
+        let egg = ingredient_named(&c, "Egg");
+        shop(&c, egg, "Egg", 2.0, "pc");
+        shop(&c, egg, "Egg", 3.0, "pc"); // same unit: merged
+        shop(&c, egg, "Egg", 1.0, "cup"); // another unit: separate
+        shop(&c, egg, "Egg", 1.0, "g"); // a mass is not a piece: separate
+        shop(&c, egg, "Egg", 2.0, "tbsp");
+        shop(&c, egg, "Egg", 1.0, "tbsp");
+        let got: Vec<_> = list(&c).into_iter().map(|(_, q, u, _)| (q.unwrap(), u.unwrap())).collect();
+        assert_eq!(
+            got,
+            [(5.0, "pc".to_string()), (1.0, "cup".to_string()), (1.0, "g".to_string()), (3.0, "tbsp".to_string())]
+        );
+        // Different ingredients never merge, even with the same unit.
+        let salt = ingredient_named(&c, "Salt");
+        shop(&c, salt, "Salt", 1.0, "pc");
+        assert_eq!(shopping_items(&c).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn shopping_checked_items_are_not_merged_into() {
+        let c = mem();
+        let flour_id = ingredient_named(&c, "Flour");
+        shop(&c, flour_id, "Flour", 500.0, "g");
+        let first = shopping_items(&c).unwrap()[0].id;
+        assert!(set_shopping_checked(&c, first, true).unwrap());
+        shop(&c, flour_id, "Flour", 250.0, "g"); // the first is already bought: a new item
+        let items_now = shopping_items(&c).unwrap();
+        assert_eq!(items_now.len(), 2);
+        assert_eq!((items_now[0].quantity, items_now[0].checked), (Some(250.0), false)); // open items come first
+        assert_eq!((items_now[1].quantity, items_now[1].checked), (Some(500.0), true));
+        shop(&c, flour_id, "Flour", 250.0, "g"); // and now merges into the open one
+        assert_eq!(shopping_items(&c).unwrap()[0].quantity, Some(500.0));
+        assert_eq!(shopping_items(&c).unwrap().len(), 2);
+        // Unchecking brings it back among the open items.
+        assert!(set_shopping_checked(&c, first, false).unwrap());
+        assert!(!set_shopping_checked(&c, 999, true).unwrap());
+        assert_eq!(counts(&c).unwrap().shopping, 2);
+    }
+
+    #[test]
+    fn shopping_custom_items_clearing_and_deleted_ingredients() {
+        let c = mem();
+        let flour_id = ingredient_named(&c, "Flour");
+        add_custom_shopping_item(&c, "Paper towels").unwrap();
+        add_custom_shopping_item(&c, "Paper towels").unwrap(); // custom items are never merged
+        shop(&c, flour_id, "Flour", 1.0, "kg");
+        assert_eq!(shopping_items(&c).unwrap().len(), 3);
+        assert_eq!(list(&c)[0], ("Paper towels".to_string(), None, None, false));
+
+        // The item outlives its ingredient and keeps its name (ON DELETE SET NULL).
+        assert!(delete_ingredient(&c, flour_id).unwrap().is_empty());
+        let flour_item = shopping_items(&c).unwrap().into_iter().find(|i| i.name == "Flour").unwrap();
+        assert_eq!((flour_item.ingredient_id, flour_item.quantity), (None, Some(1000.0)));
+
+        let ids: Vec<i64> = shopping_items(&c).unwrap().iter().map(|i| i.id).collect();
+        set_shopping_checked(&c, ids[0], true).unwrap();
+        clear_shopping(&c, true).unwrap();
+        assert_eq!(shopping_items(&c).unwrap().len(), 2);
+        delete_shopping_item(&c, ids[1]).unwrap();
+        delete_shopping_item(&c, ids[1]).unwrap(); // already gone is fine
+        assert_eq!(shopping_items(&c).unwrap().len(), 1);
+        clear_shopping(&c, false).unwrap();
+        assert!(shopping_items(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn backup_snapshot_opens_as_sqlite_and_cleans_up() {
+        let c = mem();
+        let flour_id = ingredient_named(&c, "Flour");
+        let id = save_recipe(&c, None, &cake(flour_id)).unwrap();
+        set_photo(&c, id, "image/png", b"png").unwrap();
+        add_custom_shopping_item(&c, "Salt").unwrap();
+
+        let snap = snapshot(&c).unwrap();
+        let (dir, path) = (snap.dir.clone(), snap.path.clone());
+        assert!(path.is_file());
+        {
+            let copy = Connection::open(&path).unwrap();
+            let titles: Vec<String> = recipes(&copy, "", Scope::All).unwrap().into_iter().map(|r| r.title).collect();
+            assert_eq!(titles, ["Cake"]);
+            assert_eq!(items(&copy, id).unwrap().len(), 1);
+            assert_eq!(photo(&copy, id).unwrap().unwrap().1, b"png");
+            assert_eq!(shopping_items(&copy).unwrap().len(), 1);
+            let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            assert_eq!(check, "ok");
+        }
+        drop(snap);
+        assert!(!dir.exists(), "the temp directory is removed");
+        // Two snapshots never share a path.
+        let (a, b) = (snapshot(&c).unwrap(), snapshot(&c).unwrap());
+        assert_ne!(a.path, b.path);
+        let date = today(&c).unwrap();
+        assert!(date.len() == 10 && date.starts_with("20"), "{date}");
+    }
 }
+

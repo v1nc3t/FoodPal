@@ -1,27 +1,31 @@
+mod auth;
 mod db;
 mod nutrition;
 mod prefs;
+mod shopping;
 mod views;
 
 use axum::{
     Form, Json, Router,
-    extract::{FromRequestParts, Path, Query, Request, State},
-    http::{Method, StatusCode, header, request::Parts},
+    extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use db::{Ingredient, RecipeInput, Scope};
+use db::{Ingredient, Line, RecipeInput, Scope};
 use maud::Html;
 use rusqlite::Connection;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, MutexGuard};
-use views::{Card, IngredientForm, ListQuery, RecipeForm, RowForm, Shell};
+use std::time::Duration;
+use views::{Card, Flash, IngredientForm, ListQuery, RecipeForm, RowForm, Shell};
 
 #[derive(Clone)]
 struct AppState {
     db: Arc<Mutex<Connection>>,
     http: reqwest::Client,
+    auth: Arc<auth::Auth>,
 }
 
 impl AppState {
@@ -38,6 +42,7 @@ impl AppState {
             folders: db::folders(&c)?,
             counts: db::counts(&c)?,
             back: back.into(),
+            sign_out: self.auth.enabled(),
         })
     }
 }
@@ -116,6 +121,10 @@ async fn error_pages(State(s): State<AppState>, req: Request, next: Next) -> Res
                     "Action not allowed",
                     "That page does not accept this kind of request.",
                 ),
+                StatusCode::PAYLOAD_TOO_LARGE => (
+                    "Request too large",
+                    "That request was too large for FoodPal to accept.",
+                ),
                 _ => (
                     "Request not accepted",
                     "FoodPal could not read that request. Go back and check the form.",
@@ -147,6 +156,8 @@ fn app(state: AppState) -> Router {
         .route("/", get(index))
         .route("/assets/style.css", get(css))
         .route("/assets/app.js", get(js))
+        .route("/login", get(login_page).post(login))
+        .route("/logout", post(logout))
         .route("/recipes", post(create_recipe))
         .route("/recipes/new", get(new_recipe))
         .route("/recipes/{id}", get(show_recipe).post(update_recipe))
@@ -155,6 +166,19 @@ fn app(state: AppState) -> Router {
         .route("/recipes/{id}/favorite", post(toggle_favorite))
         .route("/recipes/{id}/clone", post(clone_recipe))
         .route("/recipes/{id}/move", post(move_recipe))
+        .route("/recipes/{id}/shop", post(shop_recipe))
+        .route(
+            "/recipes/{id}/photo",
+            get(show_photo)
+                .post(upload_photo)
+                .layer(DefaultBodyLimit::max(PHOTO_BODY_LIMIT)),
+        )
+        .route("/recipes/{id}/photo/delete", post(delete_photo))
+        .route("/shopping", get(shopping_page).post(add_shopping_item))
+        .route("/shopping/clear-checked", post(clear_checked))
+        .route("/shopping/clear-all", post(clear_all))
+        .route("/shopping/{id}/check", post(check_shopping_item))
+        .route("/shopping/{id}/delete", post(delete_shopping_item))
         .route("/folders", post(create_folder))
         .route("/folders/new", get(new_folder))
         .route("/folders/{id}", post(rename_folder))
@@ -166,11 +190,14 @@ fn app(state: AppState) -> Router {
         .route("/ingredients/{id}/delete", post(delete_ingredient))
         .route("/settings", get(settings))
         .route("/settings/appearance", post(save_appearance))
+        .route("/settings/backup", get(backup))
         .route("/api/ingredients", get(api_ingredients))
         .route("/api/lookup", get(lookup))
         .route("/api/barcode/{code}", get(barcode))
         .fallback(|| async { AppError::NotFound })
         .layer(middleware::from_fn_with_state(state.clone(), error_pages))
+        // Outermost: a visitor who is not signed in never reaches a handler or the database.
+        .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
 }
 
@@ -224,12 +251,17 @@ fn load_dotenv() {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let path = env_or("FOODPAL_DB", "foodpal.db");
     let addr = env_or("FOODPAL_ADDR", "0.0.0.0:8080");
+    let password = Some(env_or("FOODPAL_PASSWORD", "")).filter(|p| !p.is_empty());
     let state = AppState {
         db: Arc::new(Mutex::new(db::open(&path)?)),
         http: nutrition::client()?,
+        auth: Arc::new(auth::Auth::new(password)),
     };
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("FoodPal listening on http://{addr} (database: {path})");
+    if state.auth.enabled() {
+        println!("Password protection is on (FOODPAL_PASSWORD).");
+    }
     axum::serve(listener, app(state)).await?;
     Ok(())
 }
@@ -354,6 +386,16 @@ async fn index(
 #[derive(Deserialize)]
 struct Scale {
     servings: Option<String>,
+    /// Set by the redirect after "Add to shopping list": how many ingredients went onto the list.
+    // shortcut: the notice is driven by the URL, so anyone can make the page claim "Added 5 items"; it only changes that line of text.
+    added: Option<String>,
+}
+
+/// A number of servings from a form or the query string: a whole number from 1 up. Anything else is ignored,
+/// which makes the page fall back to the recipe's own servings.
+fn parse_servings(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| *n >= 1)
 }
 
 async fn show_recipe(
@@ -362,22 +404,61 @@ async fn show_recipe(
     Path(id): Path<i64>,
     Query(sc): Query<Scale>,
 ) -> Res<Html> {
+    let added = sc
+        .added
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| (0..=10_000).contains(n))
+        .map(Flash::Added);
+    view_page(&s, &sh, id, parse_servings(sc.servings.as_deref()), added)
+}
+
+/// The recipe page at `servings` (None: the recipe's own).
+fn view_page(
+    s: &AppState,
+    sh: &Shell,
+    id: i64,
+    servings: Option<i64>,
+    flash: Option<Flash>,
+) -> Res<Html> {
     let c = s.db();
     let r = db::recipe(&c, id)?.ok_or(AppError::NotFound)?;
     let items = db::items(&c, id)?;
-    // Missing or invalid ?servings= falls back to the recipe's own servings.
-    let n = sc
-        .servings
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(r.servings);
+    let n = servings.unwrap_or(r.servings);
     Ok(views::recipe(
-        &sh,
+        sh,
         &r,
         &items,
         n,
         &db::recipe_allergens(&items),
+        flash,
     ))
+}
+
+#[derive(Deserialize)]
+struct ShopForm {
+    servings: Option<String>,
+}
+
+/// Puts the recipe's ingredients, scaled to the servings on screen, on the shopping list.
+async fn shop_recipe(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Form(f): Form<ShopForm>,
+) -> Res {
+    let c = s.db();
+    let r = db::recipe(&c, id)?.ok_or(AppError::NotFound)?;
+    let n = parse_servings(f.servings.as_deref()).unwrap_or(r.servings);
+    let lines: Vec<db::ShopLine> = db::items(&c, id)?
+        .iter()
+        .map(|i| db::ShopLine {
+            ingredient_id: i.ingredient.id,
+            name: i.ingredient.name.clone(),
+            quantity: nutrition::scale(i.quantity, r.servings, n),
+            unit: i.unit.clone(),
+        })
+        .collect();
+    db::add_to_shopping(&c, &lines)?;
+    redirect(&format!("/recipes/{id}?servings={n}&added={}", lines.len()))
 }
 
 async fn new_recipe(
@@ -397,21 +478,28 @@ async fn new_recipe(
         &RecipeForm::blank(folder),
         &ings,
         None,
+        None,
     ))
 }
 
 async fn edit_recipe(State(s): State<AppState>, sh: Shell, Path(id): Path<i64>) -> Res<Html> {
+    edit_page(&s, &sh, id, None)
+}
+
+/// The edit form for a saved recipe, with its photo card; `error` is shown above the form.
+fn edit_page(s: &AppState, sh: &Shell, id: i64, error: Option<&str>) -> Res<Html> {
     let c = s.db();
     let r = db::recipe(&c, id)?.ok_or(AppError::NotFound)?;
     let form = RecipeForm::from_db(&r, &db::items(&c, id)?);
     let ings = db::ingredients(&c, "")?;
     Ok(views::recipe_form(
-        &sh,
+        sh,
         &format!("/recipes/{id}"),
         "Edit recipe",
         &form,
         &ings,
-        None,
+        error,
+        Some((id, r.photo_version)),
     ))
 }
 
@@ -434,9 +522,10 @@ async fn update_recipe(
 
 fn save_recipe(s: &AppState, sh: &Shell, id: Option<i64>, fields: Vec<(String, String)>) -> Res {
     let c = s.db();
-    if let Some(id) = id {
-        db::recipe(&c, id)?.ok_or(AppError::NotFound)?;
-    }
+    let existing = match id {
+        Some(id) => Some(db::recipe(&c, id)?.ok_or(AppError::NotFound)?),
+        None => None,
+    };
     let form = parse_recipe_form(fields);
     let error = match validate_recipe(&form) {
         Ok(input)
@@ -464,6 +553,7 @@ fn save_recipe(s: &AppState, sh: &Shell, id: Option<i64>, fields: Vec<(String, S
         &form,
         &db::ingredients(&c, "")?,
         Some(&error),
+        existing.map(|r| (r.id, r.photo_version)),
     );
     Ok((StatusCode::BAD_REQUEST, page).into_response())
 }
@@ -516,19 +606,26 @@ async fn move_recipe(
     redirect(&format!("/recipes/{id}"))
 }
 
-/// Repeated `ingredient_id` / `quantity` / `unit` fields arrive in row order, so zip them back into rows.
+/// Repeated `ingredient_id` / `quantity` / `unit` / `note` fields arrive in row order, so zip them back into rows.
+/// A form without `note` fields (an older page) just has no notes.
 fn parse_recipe_form(fields: Vec<(String, String)>) -> RecipeForm {
     let mut f = RecipeForm::default();
-    let (mut ids, mut quantities, mut units) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut ids, mut quantities, mut units, mut notes) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (k, v) in fields {
         match k.as_str() {
             "title" => f.title = v,
             "servings" => f.servings = v,
             "steps" => f.steps = v,
             "folder_id" => f.folder_id = v,
+            "description" => f.description = v,
+            "prep_minutes" => f.prep_minutes = v,
+            "cook_minutes" => f.cook_minutes = v,
+            "source_url" => f.source_url = v,
             "ingredient_id" => ids.push(v),
             "quantity" => quantities.push(v),
             "unit" => units.push(v),
+            "note" => notes.push(v),
             _ => {}
         }
     }
@@ -536,10 +633,12 @@ fn parse_recipe_form(fields: Vec<(String, String)>) -> RecipeForm {
         .into_iter()
         .zip(quantities)
         .zip(units)
-        .map(|((ingredient_id, quantity), unit)| RowForm {
+        .enumerate()
+        .map(|(n, ((ingredient_id, quantity), unit))| RowForm {
             ingredient_id,
             quantity,
             unit,
+            note: notes.get(n).cloned().unwrap_or_default(),
         })
         .collect();
     f
@@ -555,6 +654,66 @@ fn number(s: &str, label: &str) -> Result<f64, String> {
     }
 }
 
+const DESCRIPTION_MAX: usize = 500;
+const NOTE_MAX: usize = 100;
+const SOURCE_URL_MAX: usize = 500;
+const MINUTES_MAX: i64 = 24 * 60;
+
+/// The description keeps its line breaks (as `\n`) but no other control characters.
+fn validate_description(raw: &str) -> Result<String, String> {
+    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    if text.chars().count() > DESCRIPTION_MAX {
+        return Err(format!(
+            "The description has at most {DESCRIPTION_MAX} characters."
+        ));
+    }
+    if text.chars().any(|c| c.is_control() && c != '\n') {
+        return Err("The description cannot contain control characters.".into());
+    }
+    Ok(text.to_string())
+}
+
+/// An optional whole number of minutes, 0 to 24 hours; empty means "not set".
+fn validate_minutes(raw: &str, label: &str) -> Result<Option<i64>, String> {
+    match raw.trim() {
+        "" => Ok(None),
+        v => v
+            .parse::<i64>()
+            .ok()
+            .filter(|m| (0..=MINUTES_MAX).contains(m))
+            .map(Some)
+            .ok_or_else(|| format!("{label} must be a whole number of minutes, 0 to {MINUTES_MAX}.")),
+    }
+}
+
+/// Empty, or a web address that starts with http:// or https:// and names a host. Anything else (javascript:, data:, ftp:)
+/// is refused, since the address is shown as a link.
+fn validate_source_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Ok(String::new());
+    }
+    if url.chars().count() > SOURCE_URL_MAX {
+        return Err(format!("The source address has at most {SOURCE_URL_MAX} characters."));
+    }
+    match views::url_host(url) {
+        Some(_) => Ok(url.to_string()),
+        None => Err("The source must be a web address starting with http:// or https://.".into()),
+    }
+}
+
+fn validate_note(raw: &str) -> Result<String, String> {
+    let note = raw.trim();
+    if note.chars().count() > NOTE_MAX {
+        return Err(format!("Ingredient notes have at most {NOTE_MAX} characters."));
+    }
+    if note.chars().any(char::is_control) {
+        return Err("Ingredient notes cannot contain control characters.".into());
+    }
+    Ok(note.to_string())
+}
+
 fn validate_recipe(f: &RecipeForm) -> Result<RecipeInput, String> {
     let title = f.title.trim().to_string();
     if title.is_empty() {
@@ -568,6 +727,10 @@ fn validate_recipe(f: &RecipeForm) -> Result<RecipeInput, String> {
         .filter(|n| *n >= 1)
         .ok_or("Servings must be a whole number, at least 1.")?;
     let folder_id = parse_folder_id(&f.folder_id)?;
+    let description = validate_description(&f.description)?;
+    let prep_minutes = validate_minutes(&f.prep_minutes, "Prep time")?;
+    let cook_minutes = validate_minutes(&f.cook_minutes, "Cook time")?;
+    let source_url = validate_source_url(&f.source_url)?;
     let mut items = Vec::new();
     for r in &f.rows {
         if r.ingredient_id.is_empty() && r.quantity.trim().is_empty() {
@@ -581,7 +744,12 @@ fn validate_recipe(f: &RecipeForm) -> Result<RecipeInput, String> {
         if !nutrition::UNITS.contains(&r.unit.as_str()) {
             return Err("Choose a valid unit.".into());
         }
-        items.push((id, quantity, r.unit.clone()));
+        items.push(Line {
+            ingredient_id: id,
+            quantity,
+            unit: r.unit.clone(),
+            note: validate_note(&r.note)?,
+        });
     }
     let steps: Vec<&str> = f
         .steps
@@ -594,6 +762,10 @@ fn validate_recipe(f: &RecipeForm) -> Result<RecipeInput, String> {
         servings,
         steps: steps.join("\n"),
         folder_id,
+        description,
+        prep_minutes,
+        cook_minutes,
+        source_url,
         items,
     })
 }
@@ -679,6 +851,267 @@ async fn delete_folder(State(s): State<AppState>, Path(id): Path<i64>) -> Res {
     redirect("/")
 }
 
+// ---------- photos ----------
+
+const PHOTO_MAX: usize = 5 * 1024 * 1024;
+/// A little above the photo limit: the multipart framing and the other fields come on top of the file.
+const PHOTO_BODY_LIMIT: usize = PHOTO_MAX + 64 * 1024;
+const _: () = assert!(PHOTO_BODY_LIMIT > PHOTO_MAX);
+/// The only types a photo is stored and served as.
+const IMAGE_TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
+
+/// The image type from the first bytes of the file: JPEG, PNG or WebP, and nothing else (no SVG, no GIF).
+/// What the browser claims about the file is never used.
+fn sniff_image(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if data.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some("image/png")
+    } else if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Where the photo forms live, so the person comes back to the page they were on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PhotoPage {
+    View,
+    Edit,
+}
+
+impl PhotoPage {
+    fn from_field(v: &str) -> PhotoPage {
+        if v == "edit" { PhotoPage::Edit } else { PhotoPage::View }
+    }
+
+    fn path(self, id: i64) -> String {
+        match self {
+            PhotoPage::View => format!("/recipes/{id}"),
+            PhotoPage::Edit => format!("/recipes/{id}/edit"),
+        }
+    }
+}
+
+/// An upload that was turned down: the status to answer with and what to tell the person.
+struct Refused(StatusCode, String);
+
+fn too_large() -> Refused {
+    Refused(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("That photo is larger than {} MB. Choose a smaller one.", PHOTO_MAX >> 20),
+    )
+}
+
+fn unreadable(e: &axum::extract::multipart::MultipartError) -> Refused {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        too_large()
+    } else {
+        Refused(StatusCode::BAD_REQUEST, "The upload could not be read. Please try again.".into())
+    }
+}
+
+/// Checks the bytes of an uploaded photo and returns its type.
+fn check_photo(data: &[u8]) -> Result<&'static str, Refused> {
+    if data.is_empty() {
+        return Err(Refused(StatusCode::BAD_REQUEST, "Choose a photo first.".into()));
+    }
+    if data.len() > PHOTO_MAX {
+        return Err(too_large());
+    }
+    sniff_image(data).ok_or_else(|| {
+        Refused(
+            StatusCode::BAD_REQUEST,
+            "That file is not a JPEG, PNG or WebP image.".into(),
+        )
+    })
+}
+
+/// Reads the multipart form: the `photo` file and the `from` page marker, in whatever order they arrive.
+async fn read_upload(mp: &mut Multipart, page: &mut PhotoPage) -> Result<Vec<u8>, Refused> {
+    let mut file = Vec::new();
+    while let Some(field) = mp.next_field().await.map_err(|e| unreadable(&e))? {
+        match field.name() {
+            Some("from") => *page = PhotoPage::from_field(&field.text().await.map_err(|e| unreadable(&e))?),
+            Some("photo") => file = field.bytes().await.map_err(|e| unreadable(&e))?.to_vec(),
+            _ => {}
+        }
+    }
+    Ok(file)
+}
+
+/// What the page's script gets back after a photo change: the new version (None: no photo any more).
+fn photo_json(c: &Connection, id: i64) -> Res {
+    let version = db::recipe(c, id)?.and_then(|r| r.photo_version);
+    Ok(Json(serde_json::json!({ "version": version })).into_response())
+}
+
+/// Stores the photo. A form post answers with a redirect back to the page it came from; the edit page's script
+/// (it sends `X-Requested-With`) gets JSON instead and stays where it is.
+async fn upload_photo(
+    State(s): State<AppState>,
+    sh: Shell,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    mut mp: Multipart,
+) -> Res {
+    db::recipe(&s.db(), id)?.ok_or(AppError::NotFound)?;
+    let script = headers.contains_key("x-requested-with");
+    let mut page = PhotoPage::View;
+    let upload = match read_upload(&mut mp, &mut page).await {
+        Ok(data) => check_photo(&data).map(|mime| (mime, data)),
+        Err(e) => Err(e),
+    };
+    match upload {
+        Ok((mime, data)) => {
+            let c = s.db();
+            if !db::set_photo(&c, id, mime, &data)? {
+                return Err(AppError::NotFound);
+            }
+            if script { photo_json(&c, id) } else { redirect(&page.path(id)) }
+        }
+        Err(Refused(status, message)) if script => {
+            Ok((status, Json(serde_json::json!({ "error": message }))).into_response())
+        }
+        // The page they came from again, with the reason above it.
+        Err(Refused(status, message)) => {
+            let html = match page {
+                PhotoPage::Edit => edit_page(&s, &sh, id, Some(&message))?,
+                PhotoPage::View => view_page(&s, &sh, id, None, Some(Flash::Error(&message)))?,
+            };
+            Ok((status, html).into_response())
+        }
+    }
+}
+
+async fn show_photo(State(s): State<AppState>, Path(id): Path<i64>) -> Res {
+    let (mime, data) = db::photo(&s.db(), id)?.ok_or(AppError::NotFound)?;
+    // The stored type was checked on the way in; check again so a hand-edited database cannot make this serve HTML.
+    let mime = IMAGE_TYPES
+        .into_iter()
+        .find(|m| *m == mime)
+        .ok_or(AppError::NotFound)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            // The URL carries the photo's version, so a changed photo is a new URL and this one never goes stale.
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct FromForm {
+    #[serde(default)]
+    from: String,
+}
+
+async fn delete_photo(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<FromForm>,
+) -> Res {
+    let c = s.db();
+    db::recipe(&c, id)?.ok_or(AppError::NotFound)?;
+    db::delete_photo(&c, id)?;
+    if headers.contains_key("x-requested-with") {
+        photo_json(&c, id)
+    } else {
+        redirect(&PhotoPage::from_field(&f.from).path(id))
+    }
+}
+
+// ---------- shopping list ----------
+
+const SHOPPING_NAME_MAX: usize = 200;
+
+fn validate_shopping_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Enter what you need to buy.".into());
+    }
+    if name.chars().count() > SHOPPING_NAME_MAX {
+        return Err(format!("Items have at most {SHOPPING_NAME_MAX} characters."));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Items cannot contain control characters.".into());
+    }
+    Ok(name.to_string())
+}
+
+async fn shopping_page(State(s): State<AppState>, sh: Shell) -> Res<Html> {
+    Ok(views::shopping_list(&sh, &db::shopping_items(&s.db())?, None, ""))
+}
+
+#[derive(Deserialize)]
+struct ItemForm {
+    #[serde(default)]
+    name: String,
+}
+
+async fn add_shopping_item(
+    State(s): State<AppState>,
+    sh: Shell,
+    Form(f): Form<ItemForm>,
+) -> Res {
+    let c = s.db();
+    match validate_shopping_name(&f.name) {
+        Ok(name) => {
+            db::add_custom_shopping_item(&c, &name)?;
+            // The fragment lets the page put the cursor back in the box, ready for the next item.
+            redirect("/shopping#add")
+        }
+        Err(e) => {
+            let page = views::shopping_list(&sh, &db::shopping_items(&c)?, Some(&e), &f.name);
+            Ok((StatusCode::BAD_REQUEST, page).into_response())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckForm {
+    #[serde(default)]
+    checked: String,
+}
+
+/// Ticks an item off (`checked=1`) or puts it back (`checked=0`). The page's script asks with `X-Requested-With`
+/// and gets a bare 204; a plain form post gets the list page back.
+async fn check_shopping_item(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<CheckForm>,
+) -> Res {
+    if !db::set_shopping_checked(&s.db(), id, f.checked == "1")? {
+        return Err(AppError::NotFound);
+    }
+    if headers.contains_key("x-requested-with") {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        redirect("/shopping")
+    }
+}
+
+async fn delete_shopping_item(State(s): State<AppState>, Path(id): Path<i64>) -> Res {
+    db::delete_shopping_item(&s.db(), id)?;
+    redirect("/shopping")
+}
+
+async fn clear_checked(State(s): State<AppState>) -> Res {
+    db::clear_shopping(&s.db(), true)?;
+    redirect("/shopping")
+}
+
+async fn clear_all(State(s): State<AppState>) -> Res {
+    db::clear_shopping(&s.db(), false)?;
+    redirect("/shopping")
+}
+
 // ---------- ingredients ----------
 
 async fn ingredients(State(s): State<AppState>, sh: Shell, Query(f): Query<Search>) -> Res<Html> {
@@ -753,6 +1186,7 @@ fn parse_ingredient_form(fields: Vec<(String, String)>) -> IngredientForm {
             "protein" => f.protein = v.clone(),
             "fat" => f.fat = v.clone(),
             "carbs" => f.carbs = v.clone(),
+            "grams_per_piece" => f.grams_per_piece = v.clone(),
             _ => {}
         }
     }
@@ -791,6 +1225,21 @@ fn save_ingredient(s: &AppState, sh: &Shell, id: Option<i64>, form: IngredientFo
         .into_response())
 }
 
+const PIECE_WEIGHT_MAX: f64 = 10_000.0;
+
+/// Optional weight of one piece in grams: above 0 and at most 10,000; empty means "not set".
+fn validate_piece_weight(raw: &str) -> Result<Option<f64>, String> {
+    match raw.trim() {
+        "" => Ok(None),
+        v => v
+            .parse::<f64>()
+            .ok()
+            .filter(|g| *g > 0.0 && *g <= PIECE_WEIGHT_MAX)
+            .map(Some)
+            .ok_or_else(|| "Weight of one piece must be a number above 0, at most 10,000 g.".into()),
+    }
+}
+
 fn validate_ingredient(f: &IngredientForm) -> Result<Ingredient, String> {
     let name = f.name.trim().to_string();
     if name.is_empty() {
@@ -804,6 +1253,7 @@ fn validate_ingredient(f: &IngredientForm) -> Result<Ingredient, String> {
         fat: number(&f.fat, "Fat")?,
         carbs: number(&f.carbs, "Carbs")?,
         allergens: f.allergens.clone(),
+        grams_per_piece: validate_piece_weight(&f.grams_per_piece)?,
     })
 }
 
@@ -845,6 +1295,136 @@ async fn save_appearance(
     redirect(back.unwrap_or("/settings"))
 }
 
+/// A consistent copy of the whole database (recipes, photos, shopping list, settings) as a file download.
+async fn backup(State(s): State<AppState>) -> Res {
+    let (snapshot, date) = {
+        let c = s.db();
+        (db::snapshot(&c)?, db::today(&c)?)
+    };
+    // shortcut: the copy is read into memory, not streamed; a database full of photos means a matching allocation.
+    let data = std::fs::read(&snapshot.path)?;
+    drop(snapshot); // deletes the temp copy; it is also deleted when the read above fails
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/vnd.sqlite3".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"foodpal-backup-{date}.db\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+// ---------- password ----------
+
+/// Where to go after signing in: a path on this site, else the home page.
+fn after_login(next: &str) -> &str {
+    prefs::local_path(next).unwrap_or("/")
+}
+
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(auth::token_from_cookies)
+}
+
+/// Behind a reverse proxy that terminates HTTPS, cookies get the Secure flag.
+fn over_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+/// With a password set, everything except the sign-in page and the assets needs a session:
+/// pages send you to the sign-in page (and back afterwards), the JSON API and the page's own script requests get a 401.
+async fn gate(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if !s.auth.enabled() || path == "/login" || path.starts_with("/assets/") {
+        return next.run(req).await;
+    }
+    if session_token(req.headers()).is_some_and(|t| s.auth.signed_in(t)) {
+        return next.run(req).await;
+    }
+    if path.starts_with("/api/") || req.headers().contains_key("x-requested-with") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Session realm=\"FoodPal\"")],
+            Json(serde_json::json!({ "error": "Sign in required" })),
+        )
+            .into_response();
+    }
+    // Only a page you were reading is worth coming back to; a POST would land on a page that does not exist.
+    let target = match (req.method(), req.uri().path_and_query()) {
+        (&Method::GET, Some(pq)) => format!("/login?next={}", views::urlenc(pq.as_str())),
+        _ => "/login".to_string(),
+    };
+    Redirect::to(&target).into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    #[serde(default)]
+    next: String,
+}
+
+async fn login_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LoginQuery>,
+) -> Res {
+    if !s.auth.enabled() || session_token(&headers).is_some_and(|t| s.auth.signed_in(t)) {
+        return redirect(after_login(&q.next));
+    }
+    let prefs = prefs::load(&s.db())?;
+    Ok(views::login(&prefs, None, after_login(&q.next)).into_response())
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    next: String,
+}
+
+async fn login(State(s): State<AppState>, headers: HeaderMap, Form(f): Form<LoginForm>) -> Res {
+    if !s.auth.enabled() {
+        return redirect("/");
+    }
+    if !s.auth.password_ok(&f.password) {
+        // shortcut: a fixed pause slows down guessing one request at a time; parallel guesses are not limited.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let prefs = prefs::load(&s.db())?;
+        let page = views::login(&prefs, Some("Wrong password"), after_login(&f.next));
+        return Ok((StatusCode::FORBIDDEN, page).into_response());
+    }
+    let token = s
+        .auth
+        .sign_in()
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok((
+        [(header::SET_COOKIE, auth::session_cookie(&token, over_https(&headers)))],
+        Redirect::to(after_login(&f.next)),
+    )
+        .into_response())
+}
+
+async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Res {
+    if let Some(token) = session_token(&headers) {
+        s.auth.sign_out(token);
+    }
+    Ok((
+        [(header::SET_COOKIE, auth::clear_cookie(over_https(&headers)))],
+        Redirect::to(if s.auth.enabled() { "/login" } else { "/" }),
+    )
+        .into_response())
+}
+
 // ---------- lookups ----------
 
 /// Name search in the bundled Swedish Food Agency list: offline, instant, always 200 with a JSON array (empty for no match).
@@ -882,6 +1462,10 @@ mod tests {
             .collect()
     }
 
+    fn line(ingredient_id: i64, quantity: f64, unit: &str) -> Line {
+        Line { ingredient_id, quantity, unit: unit.into(), note: String::new() }
+    }
+
     #[test]
     fn recipe_form_parsing() {
         let f = parse_recipe_form(pairs(&[
@@ -905,7 +1489,10 @@ mod tests {
         );
         assert_eq!(
             r.items,
-            [(3, 1.5, "kg".to_string()), (4, 2.0, "pc".to_string())]
+            [
+                Line { ingredient_id: 3, quantity: 1.5, unit: "kg".into(), note: String::new() },
+                Line { ingredient_id: 4, quantity: 2.0, unit: "pc".into(), note: String::new() },
+            ]
         );
     }
 
@@ -1005,6 +1592,7 @@ mod tests {
                 fat: 0.0,
                 carbs: 0.0,
                 allergens,
+                grams_per_piece: None,
             };
             db::save_ingredient(&c, None, &i).unwrap()
         };
@@ -1015,16 +1603,15 @@ mod tests {
             ing("Apple", vec![]),
         );
         let recipe = |title: &str, ids: &[i64]| {
-            let items = ids.iter().map(|id| (*id, 100.0, "g".to_string())).collect();
+            let items = ids.iter().map(|id| line(*id, 100.0, "g")).collect();
             db::save_recipe(
                 &c,
                 None,
                 &RecipeInput {
                     title: title.into(),
                     servings: 2,
-                    steps: String::new(),
-                    folder_id: None,
                     items,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1112,6 +1699,7 @@ mod tests {
             fat: 3.0,
             carbs: 5.0,
             allergens: vec!["milk"],
+            grams_per_piece: None,
         };
         let milk_id = db::save_ingredient(&c, None, &milk).unwrap();
         let (breakfast, dinners) = (
@@ -1120,7 +1708,7 @@ mod tests {
         );
         let mk = |title: &str, folder_id: Option<i64>, with_milk: bool| {
             let items = if with_milk {
-                vec![(milk_id, 100.0, "g".to_string())]
+                vec![line(milk_id, 100.0, "g")]
             } else {
                 vec![]
             };
@@ -1130,9 +1718,9 @@ mod tests {
                 &RecipeInput {
                     title: title.into(),
                     servings: 1,
-                    steps: String::new(),
                     folder_id,
                     items,
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -1269,5 +1857,258 @@ mod tests {
         assert_eq!(prefs::local_path("/?folder=1"), Some("/?folder=1"));
         assert_eq!(prefs::local_path("//evil.com"), None);
         assert_eq!(prefs::local_path("https://evil.com/"), None);
+    }
+
+    fn ok_recipe(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut fields = vec![("title", "T"), ("servings", "2")];
+        fields.extend_from_slice(extra);
+        pairs(&fields)
+    }
+
+    #[test]
+    fn source_url_validation() {
+        for ok in [
+            "https://example.com",
+            "http://example.com/a/b?c=d#e",
+            "HTTPS://Example.COM/Path",
+            "https://sub.example.co.uk:8080/x",
+            "https://user:pw@example.com/",
+            "http://localhost:3000",
+            "https://[::1]:8080/x",
+            "http://192.168.0.1/recipe",
+            "https://caf\u{e9}.example/",
+        ] {
+            assert_eq!(validate_source_url(ok), Ok(ok.to_string()), "{ok}");
+        }
+        assert_eq!(validate_source_url("  https://example.com/x  "), Ok("https://example.com/x".to_string()));
+        assert_eq!(validate_source_url(""), Ok(String::new()));
+        assert_eq!(validate_source_url("   "), Ok(String::new()));
+        for bad in [
+            "example.com",
+            "www.example.com/recipe",
+            "javascript:alert(1)",
+            "JavaScript://example.com/%0aalert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/file",
+            "file:///etc/passwd",
+            "//example.com/x",
+            "/relative/path",
+            "https://",
+            "http:///path",
+            "https://@/",
+            "https:// example.com",
+            "https://exa mple.com",
+            "https://example.com/\nx",
+            "https://exa<mple>.com",
+            "mailto:me@example.com",
+            "httpx://example.com",
+        ] {
+            assert!(validate_source_url(bad).is_err(), "{bad:?}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(SOURCE_URL_MAX));
+        assert!(validate_source_url(&long).is_err());
+        let exactly = format!("https://example.com/{}", "a".repeat(SOURCE_URL_MAX - "https://example.com/".len()));
+        assert!(validate_source_url(&exactly).is_ok());
+        // Through the form: a bad address rejects the recipe, a good one is stored.
+        let f = parse_recipe_form(ok_recipe(&[("source_url", "javascript:alert(1)")]));
+        assert!(validate_recipe(&f).unwrap_err().contains("http"));
+        let f = parse_recipe_form(ok_recipe(&[("source_url", " https://example.com/r ")]));
+        assert_eq!(validate_recipe(&f).unwrap().source_url, "https://example.com/r");
+    }
+
+    #[test]
+    fn minutes_validation() {
+        assert_eq!(validate_minutes("", "Prep time"), Ok(None));
+        assert_eq!(validate_minutes("  ", "Prep time"), Ok(None));
+        assert_eq!(validate_minutes("0", "Prep time"), Ok(Some(0)));
+        assert_eq!(validate_minutes(" 45 ", "Prep time"), Ok(Some(45)));
+        assert_eq!(validate_minutes("1440", "Prep time"), Ok(Some(1440)));
+        for bad in ["1441", "-1", "1.5", "x", "1e2", "NaN", "99999999999999999999", "+-3"] {
+            let e = validate_minutes(bad, "Cook time").unwrap_err();
+            assert!(e.starts_with("Cook time"), "{bad}: {e}");
+        }
+        let f = parse_recipe_form(ok_recipe(&[("prep_minutes", "15"), ("cook_minutes", "")]));
+        let r = validate_recipe(&f).unwrap();
+        assert_eq!((r.prep_minutes, r.cook_minutes), (Some(15), None));
+        assert!(validate_recipe(&parse_recipe_form(ok_recipe(&[("cook_minutes", "2000")]))).is_err());
+    }
+
+    #[test]
+    fn description_and_note_validation() {
+        assert_eq!(validate_description("  Soup.\r\n\r\nWarm. \r"), Ok("Soup.\n\nWarm.".to_string()));
+        assert_eq!(validate_description(""), Ok(String::new()));
+        let exactly = "\u{e9}".repeat(DESCRIPTION_MAX);
+        assert_eq!(validate_description(&exactly), Ok(exactly));
+        assert!(validate_description(&"a".repeat(DESCRIPTION_MAX + 1)).is_err());
+        assert!(validate_description("a\0b").is_err());
+        assert!(validate_description("a\u{7}b").is_err());
+
+        assert_eq!(validate_note("  chopped "), Ok("chopped".to_string()));
+        assert_eq!(validate_note(""), Ok(String::new()));
+        assert!(validate_note(&"a".repeat(NOTE_MAX)).is_ok());
+        assert!(validate_note(&"a".repeat(NOTE_MAX + 1)).is_err());
+        assert!(validate_note("two\nlines").is_err());
+        assert!(validate_note("tab\there").is_err());
+
+        // Notes ride along per row, in order, and a form without notes still has its rows.
+        let f = parse_recipe_form(pairs(&[
+            ("title", "T"), ("servings", "1"),
+            ("ingredient_id", "1"), ("quantity", "1"), ("unit", "g"), ("note", "diced"),
+            ("ingredient_id", "2"), ("quantity", "2"), ("unit", "pc"), ("note", ""),
+        ]));
+        let r = validate_recipe(&f).unwrap();
+        assert_eq!(r.items[0].note, "diced");
+        assert_eq!(r.items[1].note, "");
+        let old = parse_recipe_form(pairs(&[
+            ("title", "T"), ("servings", "1"), ("ingredient_id", "1"), ("quantity", "1"), ("unit", "g"),
+        ]));
+        assert_eq!(validate_recipe(&old).unwrap().items.len(), 1);
+        let too_long = "n".repeat(NOTE_MAX + 1);
+        let f = parse_recipe_form(pairs(&[
+            ("title", "T"), ("servings", "1"),
+            ("ingredient_id", "1"), ("quantity", "1"), ("unit", "g"), ("note", &too_long),
+        ]));
+        assert!(validate_recipe(&f).is_err());
+        let f = parse_recipe_form(ok_recipe(&[("description", &"d".repeat(DESCRIPTION_MAX + 1))]));
+        assert!(validate_recipe(&f).is_err());
+    }
+
+    #[test]
+    fn photos_are_recognised_by_their_first_bytes_only() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F', b'I', b'F'];
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D];
+        let webp = *b"RIFF\x24\0\0\0WEBPVP8 ";
+        assert_eq!(sniff_image(&jpeg), Some("image/jpeg"));
+        assert_eq!(sniff_image(&png), Some("image/png"));
+        assert_eq!(sniff_image(&webp), Some("image/webp"));
+        // Not images we take: GIF, SVG (also when it pretends to be a PNG), BMP, HTML, other RIFF files, nothing.
+        for (what, bytes) in [
+            ("gif", &b"GIF89a\x01\0\x01\0"[..]),
+            ("svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            ("svg with xml header", b"<?xml version=\"1.0\"?><svg/>"),
+            ("bmp", b"BM\x36\0\0\0\0\0"),
+            ("html", b"<!DOCTYPE html><script>alert(1)</script>"),
+            ("wav", b"RIFF\x24\0\0\0WAVEfmt "),
+            ("riff too short", b"RIFF\x24\0\0\0WEB"),
+            ("truncated jpeg", &[0xFF, 0xD8]),
+            ("truncated png", &[0x89, b'P', b'N']),
+            ("empty", b""),
+        ] {
+            assert_eq!(sniff_image(bytes), None, "{what}");
+        }
+        // The same bytes are judged the same whatever name or type the browser sends: only the content counts.
+        assert!(check_photo(&jpeg).is_ok());
+        let Refused(status, message) = check_photo(b"<svg/>").unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("JPEG, PNG or WebP"), "{message}");
+        assert_eq!(check_photo(b"").unwrap_err().0, StatusCode::BAD_REQUEST);
+        let mut big = png.to_vec();
+        big.resize(PHOTO_MAX + 1, 0);
+        assert_eq!(check_photo(&big).unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+        big.truncate(PHOTO_MAX);
+        assert!(check_photo(&big).is_ok(), "exactly 5 MB is fine");
+        assert_eq!(PhotoPage::from_field("edit"), PhotoPage::Edit);
+        assert_eq!(PhotoPage::from_field("anything else"), PhotoPage::View);
+        assert_eq!(PhotoPage::Edit.path(4), "/recipes/4/edit");
+        assert_eq!(PhotoPage::View.path(4), "/recipes/4");
+    }
+
+    #[test]
+    fn shopping_name_validation() {
+        assert_eq!(validate_shopping_name("  Paper towels "), Ok("Paper towels".to_string()));
+        assert_eq!(validate_shopping_name("Cr\u{e8}me fra\u{ee}che \u{1f9c8}").unwrap(), "Cr\u{e8}me fra\u{ee}che \u{1f9c8}");
+        let exactly = "a".repeat(SHOPPING_NAME_MAX);
+        assert_eq!(validate_shopping_name(&exactly), Ok(exactly));
+        assert!(validate_shopping_name(&"\u{e9}".repeat(SHOPPING_NAME_MAX)).is_ok(), "characters, not bytes");
+        for bad in ["", "   ", "\t\n", &"a".repeat(SHOPPING_NAME_MAX + 1), "a\nb", "a\0b"] {
+            assert!(validate_shopping_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn piece_weight_validation() {
+        assert_eq!(validate_piece_weight(""), Ok(None));
+        assert_eq!(validate_piece_weight(" "), Ok(None));
+        assert_eq!(validate_piece_weight("50"), Ok(Some(50.0)));
+        assert_eq!(validate_piece_weight(" 0.5 "), Ok(Some(0.5)));
+        assert_eq!(validate_piece_weight("10000"), Ok(Some(10000.0)));
+        for bad in ["0", "-5", "10000.01", "1e9", "NaN", "inf", "abc", "5 g"] {
+            assert!(validate_piece_weight(bad).is_err(), "{bad}");
+        }
+        let mut f = IngredientForm { name: "Egg".into(), ..IngredientForm::blank() };
+        assert_eq!(validate_ingredient(&f).unwrap().grams_per_piece, None);
+        f.grams_per_piece = "50".into();
+        assert_eq!(validate_ingredient(&f).unwrap().grams_per_piece, Some(50.0));
+        f.grams_per_piece = "0".into();
+        assert!(validate_ingredient(&f).is_err());
+        let parsed = parse_ingredient_form(pairs(&[("name", "Egg"), ("kcal", "143"), ("protein", "13"), ("fat", "10"), ("carbs", "1"), ("grams_per_piece", "55")]));
+        assert_eq!(validate_ingredient(&parsed).unwrap().grams_per_piece, Some(55.0));
+    }
+
+    #[test]
+    fn recipe_search_by_ingredient_name_through_the_list() {
+        let c = Connection::open_in_memory().unwrap();
+        db::init(&c).unwrap();
+        let ing = |name: &str| {
+            db::save_ingredient(&c, None, &Ingredient {
+                id: 0, name: name.into(), kcal: 100.0, protein: 0.0, fat: 0.0, carbs: 0.0, allergens: vec![], grams_per_piece: Some(50.0),
+            }).unwrap()
+        };
+        let (egg, rice) = (ing("Eggs"), ing("Rice"));
+        let mk = |title: &str, items: Vec<Line>| {
+            db::save_recipe(&c, None, &RecipeInput { title: title.into(), servings: 2, items, ..Default::default() }).unwrap()
+        };
+        mk("Fried rice", vec![line(rice, 200.0, "g"), line(egg, 2.0, "pc")]);
+        mk("Boiled", vec![line(egg, 4.0, "pc")]);
+        mk("Plain", vec![line(rice, 100.0, "g")]);
+        let titles = |q: &str| -> Vec<String> {
+            recipe_cards(&c, q, Scope::All, &[]).unwrap().into_iter().map(|x| x.recipe.title).collect()
+        };
+        assert_eq!(titles("eggs"), ["Boiled", "Fried rice"]);
+        assert_eq!(titles("EGG"), ["Boiled", "Fried rice"]);
+        assert_eq!(titles("rice"), ["Fried rice", "Plain"]); // title and ingredient both match: listed once
+        assert!(titles("flour").is_empty());
+        // Pieces count through the piece weight: 4 eggs x 50 g = 200 g = 200 kcal, so 100 kcal for each of 2 servings.
+        let cards = recipe_cards(&c, "boiled", Scope::All, &[]).unwrap();
+        assert_eq!(cards[0].kcal, 100.0);
+    }
+
+    #[test]
+    fn sign_in_redirect_target_is_a_local_path() {
+        assert_eq!(after_login("/recipes/3?servings=2"), "/recipes/3?servings=2");
+        assert_eq!(after_login("/shopping#add"), "/shopping#add");
+        assert_eq!(after_login("/"), "/");
+        for evil in [
+            "", "https://evil.example/", "//evil.example", "/\\evil.example", "\\\\evil.example", "http:evil.example",
+            "javascript:alert(1)", "evil.example", "/ok\nSet-Cookie: x=y", "/a\rb", "/\u{7}",
+        ] {
+            assert_eq!(after_login(evil), "/", "{evil:?}");
+        }
+        // What the gate puts into ?next= survives the round trip through the query string.
+        let target = "/recipes/3?servings=2&added=1";
+        let enc = views::urlenc(target);
+        assert!(!enc.contains('/') && !enc.contains('?') && !enc.contains('&'));
+        assert_eq!(after_login(target), target);
+    }
+
+    #[test]
+    fn proxy_and_cookie_headers() {
+        let mut h = HeaderMap::new();
+        assert!(!over_https(&h));
+        assert_eq!(session_token(&h), None);
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(over_https(&h));
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        assert!(!over_https(&h));
+        h.insert(header::COOKIE, "a=b; foodpal_session=tok123".parse().unwrap());
+        assert_eq!(session_token(&h), Some("tok123"));
+    }
+
+    #[test]
+    fn servings_from_forms() {
+        assert_eq!(parse_servings(Some(" 6 ")), Some(6));
+        for bad in [None, Some(""), Some("0"), Some("-2"), Some("x"), Some("1.5")] {
+            assert_eq!(parse_servings(bad), None, "{bad:?}");
+        }
     }
 }

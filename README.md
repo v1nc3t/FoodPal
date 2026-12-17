@@ -11,6 +11,14 @@ scale servings, and see calories and macros per serving. Rust, axum, SQLite, ser
   Create, rename and delete folders (deleting one moves its recipes to Unfiled), pick a folder in the recipe form, or use "Move to..." on a recipe. Search and the allergen filter work inside any folder.
 - Ingredient picker in the recipe form: type to search, arrow keys and Enter to choose, or create a missing ingredient from the same box.
 - Servings scaler: quantities and totals follow the number of servings; calories and macros are shown per serving.
+- Recipe details: a photo (JPEG, PNG or WebP up to 5 MB, shown on the recipe and as a thumbnail in the library), a short description, prep and cook time, a source link and a note per ingredient ("chopped").
+  Search finds recipes by title, description or ingredient name.
+- Weight per piece: give an ingredient a weight for one piece (an egg is about 50 g) and recipes that count it in pieces are included in the nutrition totals. Ingredients without one are listed as "not counted".
+- Shopping list: add a recipe's ingredients at the servings you are looking at, with amounts of the same ingredient added up (500 g and 1 kg make 1.5 kg), plus your own items.
+  Tick items off while you shop (no page reload with JavaScript), copy the list as text or print it.
+- Print: recipes and the shopping list have a print style: just the content, black on white, with the photo, ingredients at the current servings, steps, nutrition and allergens.
+- Backup: download the whole database as one file from Settings.
+- Optional password: set `FOODPAL_PASSWORD` to require a sign-in (see [Password](#password)).
 - The 14 EU allergens: tick them per ingredient (or fill them from a barcode lookup). Recipes show the union of their ingredients' allergens, and the recipe list can hide recipes containing selected allergens.
 - Settings page to choose the appearance: theme (system, light or dark), text size, row density, default recipe view and reduced motion.
   Appearance is stored in the database, so it applies to every browser that opens the app.
@@ -59,11 +67,27 @@ Set these as environment variables or in `.env` (see `.env.example`). All are op
 |----------------|----------------|-----------------------------------------------------------------------------|
 | `FOODPAL_DB`   | `foodpal.db`   | Path of the SQLite database file (the Docker image uses `/data/foodpal.db`) |
 | `FOODPAL_ADDR` | `0.0.0.0:8080` | Address and port to listen on                                               |
+| `FOODPAL_PASSWORD` | _(unset)_  | Require this password to use the app; unset or empty means no login          |
 
 With Docker Compose, `FOODPAL_DB` and `FOODPAL_ADDR` are fixed by `docker-compose.yml`; change the published port there instead.
 Databases from earlier versions are upgraded automatically on start.
 
-There is no login: anyone who can open the app can change the settings and the data. Do not expose it to the internet as is.
+## Password
+
+Without `FOODPAL_PASSWORD` there is no login: anyone who can open the app can change the settings and the data, so keep it on a trusted network.
+
+With `FOODPAL_PASSWORD` set, every page except the sign-in page asks for the password first (the API answers 401). A successful sign-in sets a cookie that lasts 30 days;
+"Sign out" appears at the bottom of the sidebar. A wrong password is slowed down by a second, which is all the protection against guessing there is, so choose a long one.
+Sessions are kept in memory: restarting FoodPal signs everyone out.
+
+The password and the cookie travel in clear text over plain HTTP. If the app is reachable from outside your home network, put an HTTPS reverse proxy (Caddy, nginx, Traefik) in front of it;
+the cookie is then marked `Secure` when the proxy sends `X-Forwarded-Proto: https`.
+
+## Backup and restore
+
+Settings, Data, "Download backup" gives you `foodpal-backup-YYYY-MM-DD.db`: a consistent copy of everything (recipes, photos, ingredients, shopping list, settings) as one SQLite file. It is safe to take while the app is in use.
+To restore, stop FoodPal, replace the database file (`FOODPAL_DB`, `foodpal.db` by default) with the backup, and start it again.
+With Docker the file is `/data/foodpal.db` in the `foodpal-data` volume: `docker compose cp ./foodpal-backup-2026-12-17.db foodpal:/data/foodpal.db` while the container is stopped, or the other way round to back up from the command line.
 
 ## Nutrition data
 
@@ -84,8 +108,8 @@ python3 tools/fetch_food_data.py
 cargo build --release     # or: docker compose up -d --build
 ```
 
-Volume units are converted to grams assuming water density, so calories for oil, flour, etc. are approximate;
-ingredients counted in pieces are left out of the totals.
+Volume units are converted to grams assuming water density, so calories for oil, flour, etc. are approximate.
+Ingredients counted in pieces use the ingredient's "Weight of one piece"; without one they are left out of the totals and named under the nutrition figures.
 
 ## Allergens
 
