@@ -6,7 +6,7 @@ scale servings, and see calories and macros per serving. Rust, axum, SQLite, ser
 ## Features
 
 - Ingredients with nutrition per 100 g, filled in by hand or from a food database (see [Nutrition data](#nutrition-data)); name lookups work offline.
-- Recipes with ingredient quantities in g, kg, ml, l, tsp, tbsp, cup or pieces, numbered steps, favorites and cloning.
+- Recipes with ingredient quantities in g, kg, ml, l, tsp, tbsp, cup or pieces, numbered step blocks (add, delete and drag to reorder, link ingredients to show their scaled amount), favorites and cloning.
 - A file-manager style library: a black sidebar with All recipes, Favorites, Unfiled and your own folders (one level, with counts), a breadcrumb toolbar, and recipes as a list or as tiles.
   Create, rename and delete folders (deleting one moves its recipes to Unfiled), pick a folder in the recipe form, or use "Move to..." on a recipe. Search and the allergen filter work inside any folder.
 - Ingredient picker in the recipe form: type to search, arrow keys and Enter to choose, or create a missing ingredient from the same box.

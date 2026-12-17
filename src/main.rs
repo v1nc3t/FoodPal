@@ -606,7 +606,8 @@ async fn move_recipe(
     redirect(&format!("/recipes/{id}"))
 }
 
-/// Repeated `ingredient_id` / `quantity` / `unit` / `note` fields arrive in row order, so zip them back into rows.
+/// Repeated `ingredient_id` / `quantity` / `unit` / `note` fields arrive in row order, so zip them back into rows;
+/// repeated `step` fields arrive in block order.
 /// A form without `note` fields (an older page) just has no notes.
 fn parse_recipe_form(fields: Vec<(String, String)>) -> RecipeForm {
     let mut f = RecipeForm::default();
@@ -616,7 +617,7 @@ fn parse_recipe_form(fields: Vec<(String, String)>) -> RecipeForm {
         match k.as_str() {
             "title" => f.title = v,
             "servings" => f.servings = v,
-            "steps" => f.steps = v,
+            "step" => f.steps.push(v),
             "folder_id" => f.folder_id = v,
             "description" => f.description = v,
             "prep_minutes" => f.prep_minutes = v,
@@ -654,6 +655,8 @@ fn number(s: &str, label: &str) -> Result<f64, String> {
     }
 }
 
+const STEPS_MAX: usize = 100;
+const STEP_MAX: usize = 5000;
 const DESCRIPTION_MAX: usize = 500;
 const NOTE_MAX: usize = 100;
 const SOURCE_URL_MAX: usize = 500;
@@ -672,6 +675,26 @@ fn validate_description(raw: &str) -> Result<String, String> {
         return Err("The description cannot contain control characters.".into());
     }
     Ok(text.to_string())
+}
+
+/// Each step keeps its line breaks (as `\n`) but loses trailing spaces and surrounding blank lines; empty steps are dropped.
+fn validate_steps(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut steps = Vec::new();
+    for (n, s) in raw.iter().enumerate() {
+        let text = s.replace("\r\n", "\n").replace('\r', "\n");
+        let text = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+        let text = text.trim();
+        if text.chars().count() > STEP_MAX {
+            return Err(format!("Step {} has more than {STEP_MAX} characters. Split it into two steps.", n + 1));
+        }
+        if !text.is_empty() {
+            steps.push(text.to_string());
+        }
+    }
+    if steps.len() > STEPS_MAX {
+        return Err(format!("A recipe has at most {STEPS_MAX} steps."));
+    }
+    Ok(steps)
 }
 
 /// An optional whole number of minutes, 0 to 24 hours; empty means "not set".
@@ -751,16 +774,10 @@ fn validate_recipe(f: &RecipeForm) -> Result<RecipeInput, String> {
             note: validate_note(&r.note)?,
         });
     }
-    let steps: Vec<&str> = f
-        .steps
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
     Ok(RecipeInput {
         title,
         servings,
-        steps: steps.join("\n"),
+        steps: validate_steps(&f.steps)?,
         folder_id,
         description,
         prep_minutes,
@@ -1480,13 +1497,11 @@ mod tests {
             ("ingredient_id", "4"),
             ("quantity", "2"),
             ("unit", "pc"),
-            ("steps", "Chop\r\n\r\n Boil \r\n"),
+            ("step", "Chop\r\n\r\n Boil \r\n"),
         ]));
         let r = validate_recipe(&f).unwrap();
-        assert_eq!(
-            (r.title.as_str(), r.servings, r.steps.as_str()),
-            ("Soup", 2, "Chop\nBoil")
-        );
+        assert_eq!((r.title.as_str(), r.servings), ("Soup", 2));
+        assert_eq!(r.steps, ["Chop\n\n Boil"]);
         assert_eq!(
             r.items,
             [
@@ -1494,6 +1509,46 @@ mod tests {
                 Line { ingredient_id: 4, quantity: 2.0, unit: "pc".into(), note: String::new() },
             ]
         );
+    }
+
+    #[test]
+    fn step_blocks_keep_their_order_and_lines() {
+        let f = parse_recipe_form(pairs(&[
+            ("title", "T"),
+            ("servings", "2"),
+            ("step", "  First line \r\nsecond line\r\n"),
+            ("step", " \r\n "),
+            ("step", "Third"),
+            ("step", ""),
+            ("step", "Fourth\t\n  indented"),
+        ]));
+        assert_eq!(f.steps.len(), 5, "the form keeps every block as posted");
+        let r = validate_recipe(&f).unwrap();
+        assert_eq!(r.steps, ["First line\nsecond line", "Third", "Fourth\n  indented"]);
+        assert!(validate_recipe(&parse_recipe_form(pairs(&[("title", "T"), ("servings", "1")]))).unwrap().steps.is_empty());
+    }
+
+    #[test]
+    fn step_limits() {
+        let posted = |steps: Vec<String>| {
+            let mut v = pairs(&[("title", "T"), ("servings", "1")]);
+            v.extend(steps.into_iter().map(|s| ("step".to_string(), s)));
+            validate_recipe(&parse_recipe_form(v))
+        };
+        let blocks = |n: usize| (0..n).map(|i| format!("Step {i}")).collect::<Vec<_>>();
+        assert_eq!(posted(blocks(STEPS_MAX)).unwrap().steps.len(), STEPS_MAX);
+        assert_eq!(posted(blocks(STEPS_MAX + 1)).unwrap_err(), "A recipe has at most 100 steps.");
+        // Empty blocks do not count towards the limit.
+        let mut with_blanks = blocks(STEPS_MAX);
+        with_blanks.extend(vec![String::new(); 20]);
+        assert_eq!(posted(with_blanks).unwrap().steps.len(), STEPS_MAX);
+
+        assert!(posted(vec!["x".repeat(STEP_MAX)]).is_ok());
+        let err = posted(vec!["ok".into(), "x".repeat(STEP_MAX + 1)]).unwrap_err();
+        assert_eq!(err, "Step 2 has more than 5000 characters. Split it into two steps.");
+        // Characters, not bytes; and the line breaks and trailing spaces that get dropped do not count.
+        assert!(posted(vec!["é".repeat(STEP_MAX)]).is_ok());
+        assert!(posted(vec![format!("{}\r\n   ", "x".repeat(STEP_MAX))]).is_ok());
     }
 
     #[test]

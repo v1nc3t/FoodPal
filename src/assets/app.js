@@ -1,6 +1,7 @@
 /* FoodPal: progressive enhancement. Every page works without this file; it adds the drawer, the confirm dialog,
-   live appearance settings, styled dropdowns, the ingredient combobox, live filtering, the nutrition finder, the
-   shopping list's check boxes and copy button, photo uploads and the print buttons.
+   live appearance settings, styled dropdowns, the ingredient combobox, the recipe's step blocks (add, delete, move, drag,
+   ingredient links), live filtering, the nutrition finder, the shopping list's check boxes and copy button, photo uploads
+   and the print buttons.
    User data is only ever written with textContent / attributes, never innerHTML. */
 (() => {
   'use strict';
@@ -730,6 +731,174 @@
     });
   };
 
+  // ---------- recipe form: step blocks ----------
+  // Each block is a textarea named "step". Buttons add, delete and move blocks; the grip drags one (Pointer Events, so a mouse,
+  // a pen and a finger all work). The ingredient chips put {Name} into the step that had the cursor last.
+  const initSteps = () => {
+    const list = $('#step-list'), tpl = $('#step-tpl'), addBtn = $('#add-step'), chips = $('#step-chips'), status = $('#step-status'), rows = $('#rows');
+    if (!list || !tpl || !addBtn) return;
+    const blocks = () => $$('.step-block', list);
+    let last = null; // the step textarea that had focus last
+    let drag = null;
+
+    // A textarea as tall as its text (rows=1 lets it shrink; the page must not jump while it does).
+    const grow = (ta) => {
+      const y = scrollY;
+      ta.style.height = 'auto';
+      ta.style.height = ta.scrollHeight + ta.offsetHeight - ta.clientHeight + 'px';
+      if (scrollY !== y) scrollTo(scrollX, y);
+    };
+    const announce = (msg) => { // clearing first makes a repeated message be read again
+      status.textContent = '';
+      setTimeout(() => { status.textContent = msg; }, 50);
+    };
+    const renumber = () => {
+      const all = blocks();
+      all.forEach((b, i) => {
+        $('.step-n', b).textContent = String(i + 1);
+        $('textarea', b).setAttribute('aria-label', 'Step ' + (i + 1));
+        $('[data-step=up]', b).setAttribute('aria-disabled', String(i === 0)); // stays focusable, so a keyboard user keeps their place
+        $('[data-step=down]', b).setAttribute('aria-disabled', String(i === all.length - 1));
+      });
+    };
+    const addBlock = (after) => {
+      const li = tpl.content.firstElementChild.cloneNode(true);
+      const ta = $('textarea', li);
+      ta.rows = 1;
+      if (after) after.after(li); else list.append(li);
+      renumber();
+      grow(ta);
+      ta.focus();
+      return ta;
+    };
+
+    // The page comes with an empty spare block for use without script; with script the "Add step" button does that.
+    $$('[data-spare]', list).forEach((li) => { if (blocks().length > 1) li.remove(); });
+    $$('textarea', list).forEach((ta) => { ta.rows = 1; grow(ta); });
+    renumber();
+
+    addBtn.addEventListener('click', () => addBlock());
+    list.addEventListener('input', (e) => { if (e.target.matches('textarea')) grow(e.target); });
+    list.addEventListener('focusin', (e) => { if (e.target.matches('textarea')) last = e.target; });
+    list.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.matches('textarea')) {
+        e.preventDefault();
+        addBlock(e.target.closest('.step-block'));
+      }
+    });
+    list.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-step]');
+      if (!btn) return;
+      const li = btn.closest('.step-block'), act = btn.dataset.step;
+      if (act === 'delete') {
+        const next = li.nextElementSibling || li.previousElementSibling;
+        li.remove();
+        renumber();
+        (next ? $('textarea', next) : addBtn).focus();
+        announce('Step deleted.');
+        return;
+      }
+      const other = act === 'up' ? li.previousElementSibling : li.nextElementSibling;
+      if (!other) return;
+      if (act === 'up') other.before(li); else other.after(li);
+      renumber();
+      btn.focus(); // moving the block dropped the focus
+      li.scrollIntoView({ block: 'nearest' });
+      announce(`Step moved to position ${blocks().indexOf(li) + 1} of ${blocks().length}.`);
+    });
+    let raf = 0;
+    addEventListener('resize', () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => $$('textarea', list).forEach(grow)); });
+    addEventListener('pageshow', () => { $$('textarea', list).forEach(grow); refreshChips(); }); // the browser puts remembered text back
+
+    // Drag and drop. The block leaves the list's flow and follows the pointer; a dashed placeholder holds the place it would
+    // take. Near the top or bottom edge of the window the page scrolls.
+    const EDGE = 72, SPEED = 18; // px from the window edge where scrolling starts, and px per frame right at the edge
+    const follow = () => { drag.li.style.top = drag.y - drag.dy - list.getBoundingClientRect().top + 'px'; };
+    const place = () => {
+      const before = blocks().find((b) => b !== drag.li && drag.y < b.getBoundingClientRect().top + b.offsetHeight / 2);
+      if (before) { if (before.previousElementSibling !== drag.ph) before.before(drag.ph); } else if (list.lastElementChild !== drag.ph) list.append(drag.ph);
+    };
+    const tick = () => {
+      const h = innerHeight, y = drag.y;
+      const v = y < EDGE ? -(1 - y / EDGE) : y > h - EDGE ? 1 - (h - y) / EDGE : 0;
+      drag.raf = 0;
+      if (!v) return;
+      scrollBy({ top: Math.round(v * SPEED) || Math.sign(v), behavior: 'instant' }); // never smooth: it would lag behind the pointer
+      follow();
+      place();
+      drag.raf = requestAnimationFrame(tick);
+    };
+    const finish = (id, drop) => {
+      if (!drag || id !== drag.id) return;
+      const { li, ph } = drag;
+      cancelAnimationFrame(drag.raf);
+      if (drop) ph.replaceWith(li); else ph.remove();
+      li.classList.remove('dragging');
+      li.removeAttribute('style');
+      root.classList.remove('sorting');
+      drag = null;
+      renumber();
+      if (drop) announce(`Step moved to position ${blocks().indexOf(li) + 1} of ${blocks().length}.`);
+    };
+    list.addEventListener('pointerdown', (e) => {
+      const grip = e.target.closest('.step-grip');
+      if (!grip || drag || e.button !== 0 || !e.isPrimary) return;
+      e.preventDefault(); // no text selection, no focus change
+      const li = grip.closest('.step-block'), r = li.getBoundingClientRect();
+      const ph = el('li', 'step-ph');
+      ph.setAttribute('aria-hidden', 'true');
+      ph.style.height = r.height + 'px';
+      li.before(ph);
+      li.style.width = r.width + 'px';
+      li.classList.add('dragging');
+      grip.setPointerCapture(e.pointerId);
+      drag = { li, ph, id: e.pointerId, dy: e.clientY - r.top, y: e.clientY, raf: 0 };
+      root.classList.add('sorting');
+      follow();
+    });
+    list.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      drag.y = e.clientY;
+      follow();
+      place();
+      if (!drag.raf) drag.raf = requestAnimationFrame(tick);
+    });
+    list.addEventListener('pointerup', (e) => finish(e.pointerId, true));
+    list.addEventListener('pointercancel', (e) => finish(e.pointerId, false));
+    document.addEventListener('keydown', (e) => { if (drag && e.key === 'Escape') finish(drag.id, false); });
+    document.addEventListener('selectstart', (e) => { if (drag) e.preventDefault(); }); // a drag must not select the page
+
+    // Ingredient chips: the names chosen in the ingredient rows, kept up to date as rows change.
+    function refreshChips() {
+      const seen = new Set(), names = [];
+      if (rows) $$('select[name=ingredient_id]', rows).forEach((sel) => {
+        const name = sel.value && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.trim() : '';
+        if (name && !seen.has(name.toLowerCase())) { seen.add(name.toLowerCase()); names.push(name); }
+      });
+      chips.replaceChildren(...names.map((name) => {
+        const b = el('button', 'step-chip', name);
+        b.type = 'button';
+        b.title = 'Insert {' + name + '} in the step';
+        return b;
+      }));
+    }
+    refreshChips();
+    if (rows) {
+      rows.addEventListener('change', refreshChips);
+      new MutationObserver(refreshChips).observe(rows, { childList: true });
+    }
+    chips.addEventListener('click', (e) => {
+      const chip = e.target.closest('.step-chip');
+      if (!chip) return;
+      const all = blocks();
+      const ta = last && last.isConnected ? last : all.length ? $('textarea', all[all.length - 1]) : addBlock();
+      const at = ta === last ? [ta.selectionStart, ta.selectionEnd] : [ta.value.length, ta.value.length]; // a block never focused: at its end
+      ta.setRangeText('{' + chip.textContent + '}', at[0], at[1], 'end');
+      ta.focus();
+      grow(ta);
+    });
+  };
+
   // ---------- ingredient form: find nutrition data ----------
   const initFinder = () => {
     const q = $('#finder-q'), go = $('#finder-go'), status = $('#finder-status'), list = $('#finder-list'), note = $('#finder-note'), name = $('#name');
@@ -1073,6 +1242,7 @@
     initStepper();
     initIngredientFilter();
     initRecipeForm();
+    initSteps();
     initSelects();
     initFinder();
     initPhotos();

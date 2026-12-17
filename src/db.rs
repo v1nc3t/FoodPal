@@ -58,7 +58,8 @@ pub struct Recipe {
     pub id: i64,
     pub title: String,
     pub servings: i64,
-    pub steps: String,
+    /// The step blocks in order, each possibly several lines.
+    pub steps: Vec<String>,
     pub favorite: bool,
     pub folder_id: Option<i64>,
     pub description: String,
@@ -121,7 +122,7 @@ pub struct Line {
 pub struct RecipeInput {
     pub title: String,
     pub servings: i64,
-    pub steps: String,
+    pub steps: Vec<String>,
     pub folder_id: Option<i64>,
     pub description: String,
     pub prep_minutes: Option<i64>,
@@ -206,6 +207,7 @@ pub fn init(c: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS recipe_line_recipe ON recipe_ingredient(recipe_id);
          CREATE INDEX IF NOT EXISTS shopping_ingredient ON shopping_item(ingredient_id);",
     )?;
+    migrate_steps(c)?;
     // Nutrition lookups need no key any more: drop one saved by an earlier version so no stale secret stays in the file.
     delete_setting(c, OLD_KEY_SETTING)?;
     Ok(())
@@ -226,6 +228,44 @@ fn add_column(c: &Connection, table: &str, column: &str, definition: &str) -> Re
         )?;
     }
     Ok(())
+}
+
+/// Steps used to be one text column with a step per line. The first start that finds no `recipe_step` table makes each
+/// line a row, in one transaction (a failure leaves the old layout as it was, to be tried again).
+fn migrate_steps(c: &Connection) -> Result<()> {
+    let made: i64 = c.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'recipe_step'",
+        [],
+        |r| r.get(0),
+    )?;
+    if made > 0 {
+        return Ok(());
+    }
+    let tx = c.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE recipe_step (
+             id INTEGER PRIMARY KEY,
+             recipe_id INTEGER NOT NULL REFERENCES recipe(id) ON DELETE CASCADE,
+             position INTEGER NOT NULL,
+             body TEXT NOT NULL
+         );
+         CREATE INDEX recipe_step_recipe ON recipe_step(recipe_id, position);",
+    )?;
+    // `recipe.steps` is legacy: kept, and never written again, so a downgrade still shows the old steps.
+    let old: Vec<(i64, String)> = tx
+        .prepare("SELECT id, steps FROM recipe ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_>>()?;
+    for (id, text) in old {
+        let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        for (pos, line) in lines.enumerate() {
+            tx.execute(
+                "INSERT INTO recipe_step (recipe_id, position, body) VALUES (?1, ?2, ?3)",
+                params![id, pos as i64, line],
+            )?;
+        }
+    }
+    tx.commit()
 }
 
 const OLD_KEY_SETTING: &str = "usda_api_key";
@@ -317,7 +357,7 @@ pub fn delete_ingredient(c: &Connection, id: i64) -> Result<Vec<String>> {
 }
 
 /// Columns of a recipe row, table aliased `r`; the photo's version comes from the photo table.
-const RECIPE_COLS: &str = "r.id, r.title, r.servings, r.steps, r.favorite, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url,
+const RECIPE_COLS: &str = "r.id, r.title, r.servings, r.favorite, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url,
     (SELECT p.version FROM recipe_photo p WHERE p.recipe_id = r.id)";
 
 fn recipe_row(r: &Row) -> Result<Recipe> {
@@ -325,15 +365,24 @@ fn recipe_row(r: &Row) -> Result<Recipe> {
         id: r.get(0)?,
         title: r.get(1)?,
         servings: r.get(2)?,
-        steps: r.get(3)?,
-        favorite: r.get(4)?,
-        folder_id: r.get(5)?,
-        description: r.get(6)?,
-        prep_minutes: r.get(7)?,
-        cook_minutes: r.get(8)?,
-        source_url: r.get(9)?,
-        photo_version: r.get(10)?,
+        steps: Vec::new(), // filled in by `with_steps`
+        favorite: r.get(3)?,
+        folder_id: r.get(4)?,
+        description: r.get(5)?,
+        prep_minutes: r.get(6)?,
+        cook_minutes: r.get(7)?,
+        source_url: r.get(8)?,
+        photo_version: r.get(9)?,
     })
+}
+
+/// The recipe with its step blocks loaded, in order.
+fn with_steps(c: &Connection, mut r: Recipe) -> Result<Recipe> {
+    r.steps = c
+        .prepare("SELECT body FROM recipe_step WHERE recipe_id = ?1 ORDER BY position")?
+        .query_map([r.id], |row| row.get(0))?
+        .collect::<Result<_>>()?;
+    Ok(r)
 }
 
 /// Recipes in `scope` whose title, description or any ingredient name contains `q`: favorites first, then alphabetical.
@@ -351,10 +400,11 @@ pub fn recipes(c: &Connection, q: &str, scope: Scope) -> Result<Vec<Recipe>> {
                 WHERE ri.recipe_id = r.id AND i.name LIKE ?1 ESCAPE '\\')){clause}
          ORDER BY r.favorite DESC, r.title COLLATE NOCASE"
     ))?;
-    match folder {
-        Some(id) => st.query_map(params![like(q), id], recipe_row)?.collect(),
-        None => st.query_map([like(q)], recipe_row)?.collect(),
-    }
+    let found: Vec<Recipe> = match folder {
+        Some(id) => st.query_map(params![like(q), id], recipe_row)?.collect::<Result<_>>()?,
+        None => st.query_map([like(q)], recipe_row)?.collect::<Result<_>>()?,
+    };
+    found.into_iter().map(|r| with_steps(c, r)).collect()
 }
 
 pub fn recipe(c: &Connection, id: i64) -> Result<Option<Recipe>> {
@@ -363,7 +413,9 @@ pub fn recipe(c: &Connection, id: i64) -> Result<Option<Recipe>> {
         [id],
         recipe_row,
     )
-    .optional()
+    .optional()?
+    .map(|r| with_steps(c, r))
+    .transpose()
 }
 
 pub fn items(c: &Connection, recipe_id: i64) -> Result<Vec<Item>> {
@@ -383,24 +435,25 @@ pub fn items(c: &Connection, recipe_id: i64) -> Result<Vec<Item>> {
     .collect()
 }
 
-/// Insert (id = None) or replace all fields and ingredient lines of an existing recipe. The photo is left alone.
+/// Insert (id = None) or replace all fields, ingredient lines and steps of an existing recipe. The photo is left alone.
 pub fn save_recipe(c: &Connection, id: Option<i64>, r: &RecipeInput) -> Result<i64> {
     let tx = c.unchecked_transaction()?;
     let id = match id {
         Some(id) => {
             tx.execute(
-                "UPDATE recipe SET title = ?1, servings = ?2, steps = ?3, folder_id = ?4,
-                     description = ?5, prep_minutes = ?6, cook_minutes = ?7, source_url = ?8 WHERE id = ?9",
-                params![r.title, r.servings, r.steps, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url, id],
+                "UPDATE recipe SET title = ?1, servings = ?2, folder_id = ?3,
+                     description = ?4, prep_minutes = ?5, cook_minutes = ?6, source_url = ?7 WHERE id = ?8",
+                params![r.title, r.servings, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url, id],
             )?;
             tx.execute("DELETE FROM recipe_ingredient WHERE recipe_id = ?1", [id])?;
+            tx.execute("DELETE FROM recipe_step WHERE recipe_id = ?1", [id])?;
             id
         }
         None => {
             tx.execute(
-                "INSERT INTO recipe (title, servings, steps, folder_id, description, prep_minutes, cook_minutes, source_url)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![r.title, r.servings, r.steps, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url],
+                "INSERT INTO recipe (title, servings, folder_id, description, prep_minutes, cook_minutes, source_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![r.title, r.servings, r.folder_id, r.description, r.prep_minutes, r.cook_minutes, r.source_url],
             )?;
             tx.last_insert_rowid()
         }
@@ -410,6 +463,12 @@ pub fn save_recipe(c: &Connection, id: Option<i64>, r: &RecipeInput) -> Result<i
             "INSERT INTO recipe_ingredient (recipe_id, ingredient_id, quantity, unit, position, note)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, l.ingredient_id, l.quantity, l.unit, pos as i64, l.note],
+        )?;
+    }
+    for (pos, body) in r.steps.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO recipe_step (recipe_id, position, body) VALUES (?1, ?2, ?3)",
+            params![id, pos as i64, body],
         )?;
     }
     tx.commit()?;
@@ -438,12 +497,12 @@ pub fn move_recipe(c: &Connection, id: i64, folder_id: Option<i64>) -> Result<bo
     )? > 0)
 }
 
-/// Copies a recipe (same folder, details, notes and photo) as "Copy of <title>" (not a favorite). None if it does not exist.
+/// Copies a recipe (same folder, details, notes, steps and photo) as "Copy of <title>" (not a favorite). None if it does not exist.
 pub fn clone_recipe(c: &Connection, id: i64) -> Result<Option<i64>> {
     let tx = c.unchecked_transaction()?;
     let copied = tx.execute(
-        "INSERT INTO recipe (title, servings, steps, folder_id, description, prep_minutes, cook_minutes, source_url)
-         SELECT 'Copy of ' || title, servings, steps, folder_id, description, prep_minutes, cook_minutes, source_url FROM recipe WHERE id = ?1",
+        "INSERT INTO recipe (title, servings, folder_id, description, prep_minutes, cook_minutes, source_url)
+         SELECT 'Copy of ' || title, servings, folder_id, description, prep_minutes, cook_minutes, source_url FROM recipe WHERE id = ?1",
         [id],
     )?;
     if copied == 0 {
@@ -453,6 +512,10 @@ pub fn clone_recipe(c: &Connection, id: i64) -> Result<Option<i64>> {
     tx.execute(
         "INSERT INTO recipe_ingredient (recipe_id, ingredient_id, quantity, unit, position, note)
          SELECT ?1, ingredient_id, quantity, unit, position, note FROM recipe_ingredient WHERE recipe_id = ?2",
+        [new_id, id],
+    )?;
+    tx.execute(
+        "INSERT INTO recipe_step (recipe_id, position, body) SELECT ?1, position, body FROM recipe_step WHERE recipe_id = ?2",
         [new_id, id],
     )?;
     tx.execute(
@@ -793,7 +856,7 @@ mod tests {
         RecipeInput {
             title: "Cake".into(),
             servings: 4,
-            steps: "Mix\nBake".into(),
+            steps: vec!["Mix".into(), "Bake".into()],
             items: vec![line(ingredient_id, 200.0, "g")],
             ..Default::default()
         }
@@ -821,9 +884,10 @@ mod tests {
         let id = save_recipe(&c, None, &cake(flour_id)).unwrap();
         let r = recipe(&c, id).unwrap().unwrap();
         assert_eq!(
-            (r.title.as_str(), r.servings, r.steps.as_str(), r.favorite),
-            ("Cake", 4, "Mix\nBake", false)
+            (r.title.as_str(), r.servings, r.favorite),
+            ("Cake", 4, false)
         );
+        assert_eq!(r.steps, ["Mix", "Bake"]);
         let its = items(&c, id).unwrap();
         assert_eq!(its.len(), 1);
         assert_eq!(
@@ -1231,7 +1295,8 @@ mod tests {
         }
         // Old rows keep their data and get the defaults.
         let r = recipe(&c, 1).unwrap().unwrap();
-        assert_eq!((r.title.as_str(), r.steps.as_str(), r.description.as_str()), ("Old omelette", "Whisk", ""));
+        assert_eq!((r.title.as_str(), r.description.as_str()), ("Old omelette", ""));
+        assert_eq!(r.steps, ["Whisk"]);
         assert_eq!((r.prep_minutes, r.cook_minutes, r.photo_version), (None, None, None));
         assert_eq!(r.source_url, "");
         let its = items(&c, 1).unwrap();
@@ -1385,6 +1450,74 @@ mod tests {
     }
 
     #[test]
+    fn old_database_gets_its_step_lines_as_rows_once() {
+        // The schema before step blocks: `steps` is one text with a step per line.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE recipe (id INTEGER PRIMARY KEY, title TEXT NOT NULL, servings INTEGER NOT NULL CHECK (servings >= 1),
+                 steps TEXT NOT NULL DEFAULT '', favorite INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO recipe (title, servings, steps) VALUES ('Omelette', 2, 'Whisk\nFry');
+             INSERT INTO recipe (title, servings, steps) VALUES ('Toast', 1, '  Slice \r\n\n\n Toast  \n');
+             INSERT INTO recipe (title, servings, steps) VALUES ('Water', 1, '');",
+        )
+        .unwrap();
+        init(&c).unwrap();
+        let steps = |id| recipe(&c, id).unwrap().unwrap().steps;
+        assert_eq!(steps(1), ["Whisk", "Fry"], "one line, one step, in order");
+        assert_eq!(steps(2), ["Slice", "Toast"], "trimmed, blank lines dropped");
+        assert!(steps(3).is_empty());
+        // Starting again must not copy them a second time, not even after the new layout has been edited.
+        init(&c).unwrap();
+        assert_eq!(steps(1), ["Whisk", "Fry"]);
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM recipe_step", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 4);
+        c.execute("DELETE FROM recipe_step WHERE recipe_id = 1", []).unwrap();
+        init(&c).unwrap();
+        assert!(steps(1).is_empty(), "a deleted step does not come back from the legacy column");
+        // The old column stays as it was.
+        let legacy: String = c.query_row("SELECT steps FROM recipe WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(legacy, "Whisk\nFry");
+    }
+
+    #[test]
+    fn steps_round_trip_in_order_with_several_lines() {
+        let c = mem();
+        let flour_id = ingredient_named(&c, "Flour");
+        let steps: Vec<String> = ["Mix the {Flour}\nand stir", "Rest", "Bake\n\nuntil golden"].map(String::from).into();
+        let id = save_recipe(&c, None, &RecipeInput { steps: steps.clone(), ..cake(flour_id) }).unwrap();
+        assert_eq!(recipe(&c, id).unwrap().unwrap().steps, steps);
+        assert_eq!(recipes(&c, "", Scope::All).unwrap()[0].steps, steps, "lists carry the steps too");
+
+        // Saving again replaces them (new order, fewer, none) and never touches the legacy column.
+        let reordered: Vec<String> = vec![steps[2].clone(), steps[0].clone()];
+        save_recipe(&c, Some(id), &RecipeInput { steps: reordered.clone(), ..cake(flour_id) }).unwrap();
+        assert_eq!(recipe(&c, id).unwrap().unwrap().steps, reordered);
+        save_recipe(&c, Some(id), &RecipeInput { steps: vec![], ..cake(flour_id) }).unwrap();
+        assert!(recipe(&c, id).unwrap().unwrap().steps.is_empty());
+        let legacy: String = c.query_row("SELECT steps FROM recipe WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(legacy, "");
+    }
+
+    #[test]
+    fn clone_copies_steps_and_deleting_cascades() {
+        let c = mem();
+        let flour_id = ingredient_named(&c, "Flour");
+        let id = save_recipe(&c, None, &cake(flour_id)).unwrap();
+        let copy = clone_recipe(&c, id).unwrap().unwrap();
+        assert_eq!(recipe(&c, copy).unwrap().unwrap().steps, ["Mix", "Bake"]);
+        // Independent after the copy.
+        save_recipe(&c, Some(copy), &RecipeInput { steps: vec!["Eat".into()], ..cake(flour_id) }).unwrap();
+        assert_eq!(recipe(&c, id).unwrap().unwrap().steps, ["Mix", "Bake"]);
+
+        let count = |id: i64| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM recipe_step WHERE recipe_id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((count(id), count(copy)), (2, 1));
+        delete_recipe(&c, id).unwrap();
+        assert_eq!((count(id), count(copy)), (0, 1), "the steps go with the recipe, only its own");
+    }
+
+    #[test]
     fn piece_weight_round_trips() {
         let c = mem();
         let id = save_ingredient(&c, None, &Ingredient { name: "Egg".into(), grams_per_piece: Some(50.0), ..flour() }).unwrap();
@@ -1509,6 +1642,7 @@ mod tests {
             assert_eq!(titles, ["Cake"]);
             assert_eq!(items(&copy, id).unwrap().len(), 1);
             assert_eq!(photo(&copy, id).unwrap().unwrap().1, b"png");
+            assert_eq!(recipe(&copy, id).unwrap().unwrap().steps, ["Mix", "Bake"], "the steps are in the backup");
             assert_eq!(shopping_items(&copy).unwrap().len(), 1);
             let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
             assert_eq!(check, "ok");

@@ -21,7 +21,8 @@ const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/s
 pub struct RecipeForm {
     pub title: String,
     pub servings: String,
-    pub steps: String,
+    /// The step blocks as typed, in order.
+    pub steps: Vec<String>,
     /// A folder id, or empty for unfiled.
     pub folder_id: String,
     pub description: String,
@@ -868,6 +869,26 @@ fn ing_row(r: &RowForm, ings: &[Ingredient]) -> Html {
     }
 }
 
+/// One step block of the editor. Without script it is a plain textarea: the move, delete and drag controls are `js-only`.
+/// `spare` marks the empty block added for the no-script page; script drops it when there are other blocks.
+fn step_block(n: usize, body: &str, spare: bool) -> Html {
+    let btn = |act: &str, label: &str, ic: &str| {
+        html! { button.btn.ghost.icon.sm type="button" data-step=(act) aria-label=(label) title=(label) { (icon(ic)) } }
+    };
+    html! {
+        li.step-block data-spare[spare] {
+            span.step-grip.js-only aria-hidden="true" title="Drag to reorder" { (icon("grip-vertical")) }
+            span.step-n aria-hidden="true" { (n) }
+            textarea name="step" rows="3" maxlength="5000" aria-label=(format!("Step {n}")) { (body) }
+            div.step-tools.js-only {
+                (btn("up", "Move up", "arrow-up"))
+                (btn("down", "Move down", "arrow-down"))
+                (btn("delete", "Delete step", "trash"))
+            }
+        }
+    }
+}
+
 /// Ingredient data for the combobox. Also served by `/api/ingredients`.
 pub fn ingredient_data(ings: &[Ingredient]) -> Value {
     let abbr = |key: &str| match key {
@@ -1002,11 +1023,22 @@ pub fn recipe_form(
                         div id="rows" { @for r in &f.rows { (ing_row(r, ings)) } }
                         button.btn.ghost id="add" type="button" { (icon("plus")) span { "Add ingredient" } }
                     }
-                    section.card {
-                        div.field {
-                            label for="steps" { "Steps" span.hint { " one per line" } }
-                            textarea id="steps" name="steps" rows="8" { (f.steps) }
+                    section.card.steps-card aria-labelledby="steps-title" {
+                        div.card-head {
+                            h2 id="steps-title" { (icon("list")) "Steps" }
                         }
+                        ol.step-list id="step-list" aria-labelledby="steps-title" {
+                            @for (i, body) in f.steps.iter().enumerate() { (step_block(i + 1, body, false)) }
+                            @if f.steps.last().is_none_or(|b| !b.trim().is_empty()) { (step_block(f.steps.len() + 1, "", true)) }
+                        }
+                        div.step-add.js-only {
+                            button.btn.ghost id="add-step" type="button" { (icon("plus")) span { "Add step" } }
+                        }
+                        div.step-link.js-only {
+                            p.hint { "Click an ingredient to link it. Linked ingredients show their amount." }
+                            div.step-chips id="step-chips" {}
+                        }
+                        div.sr id="step-status" role="status" {}
                     }
                 }
                 div.form-actions {
@@ -1016,6 +1048,7 @@ pub fn recipe_form(
             }
         }
         template id="row-tpl" { (ing_row(&RowForm::default(), ings)) }
+        template id="step-tpl" { (step_block(0, "", false)) }
         script type="application/json" id="ingredients-data" { (json_for_script(&ingredient_data(ings))) }
     };
     layout(sh, page, body)
@@ -1148,6 +1181,48 @@ pub fn url_host(url: &str) -> Option<String> {
     valid.then(|| host.to_lowercase())
 }
 
+/// A step's text cut into plain text and ingredient links.
+enum Piece<'a> {
+    Text(&'a str),
+    Link(&'a Item),
+}
+
+/// Splits a step at its `{Ingredient}` tokens. A token naming one of the recipe's ingredients (ignoring case and
+/// surrounding spaces) becomes a link; any other `{text}` becomes plain text without the braces; a `{` with no `}`
+/// after it stays as it is.
+// shortcut: links are by name, so renaming an ingredient turns its links into plain text.
+// shortcut: two rows with the same ingredient link to the first row.
+fn step_pieces<'a>(body: &'a str, items: &'a [Item]) -> Vec<Piece<'a>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(open) = rest.find('{') {
+        let Some(len) = rest[open + 1..].find('}') else { break };
+        let name = &rest[open + 1..open + 1 + len];
+        let key = name.trim().to_lowercase();
+        out.push(Piece::Text(&rest[..open]));
+        out.push(match items.iter().find(|i| i.ingredient.name.to_lowercase() == key) {
+            Some(item) => Piece::Link(item),
+            None => Piece::Text(name),
+        });
+        rest = &rest[open + len + 2..];
+    }
+    out.push(Piece::Text(rest));
+    out
+}
+
+/// A link shows the ingredient with its amount for `n` servings, like the ingredient list does.
+fn step_piece(p: &Piece, base_servings: i64, n: i64) -> Html {
+    match p {
+        Piece::Text(t) => html! { (t) },
+        Piece::Link(i) => html! {
+            span.ing-ref {
+                (i.ingredient.name) " "
+                span.ing-amt { (fmt_qty(nutrition::scale(i.quantity, base_servings, n))) " " (i.unit) }
+            }
+        },
+    }
+}
+
 /// `n` is the number of servings to display (quantities and totals are rescaled to it).
 pub fn recipe(
     sh: &Shell,
@@ -1164,7 +1239,6 @@ pub fn recipe(
     let one = |v: f64| fmt_qty((v * 10.0).round() / 10.0);
     let folder = r.folder_id.and_then(|fid| sh.folder(fid));
     let split = macro_split(per.protein, per.fat, per.carbs);
-    let steps: Vec<&str> = r.steps.lines().filter(|l| !l.trim().is_empty()).collect();
     let times = time_parts(r.prep_minutes, r.cook_minutes);
     let source = url_host(&r.source_url);
     let missing = nutrition::uncounted(items);
@@ -1184,7 +1258,7 @@ pub fn recipe(
     page.tools = html! { (plain_search()) (new_recipe_button(&page.new_href)) };
     page.status = Some(html! {
         (counted(items.len() as i64, "ingredient", "ingredients"))
-        " \u{b7} " (counted(steps.len() as i64, "step", "steps"))
+        " \u{b7} " (counted(r.steps.len() as i64, "step", "steps"))
     });
 
     let stats = [
@@ -1283,10 +1357,10 @@ pub fn recipe(
                             }
                         }
                     }
-                    @if !steps.is_empty() {
+                    @if !r.steps.is_empty() {
                         section aria-labelledby="steps-h" {
                             h2 id="steps-h" { "Steps" }
-                            ol.steps { @for s in &steps { li { span { (s) } } } }
+                            ol.steps { @for s in &r.steps { li { span { @for p in step_pieces(s, items) { (step_piece(&p, r.servings, n)) } } } } }
                         }
                     }
                 }
@@ -1854,7 +1928,7 @@ mod tests {
             id: 1,
             title: EVIL.into(),
             servings: 2,
-            steps: format!("{EVIL}\nsecond"),
+            steps: vec![format!("{EVIL}\nsecond"), EVIL.into()],
             favorite: true,
             folder_id: Some(1),
             description: format!("{EVIL}\nsecond line"),
@@ -1900,7 +1974,7 @@ mod tests {
         );
         let form = RecipeForm {
             title: EVIL.into(),
-            steps: EVIL.into(),
+            steps: vec![EVIL.into(), format!("{{{EVIL}}}")],
             description: EVIL.into(),
             source_url: EVIL.into(),
             rows: vec![RowForm {
@@ -2132,7 +2206,7 @@ mod tests {
             id: 1,
             title: "Omelette".into(),
             servings: 2,
-            steps: "Whisk".into(),
+            steps: vec!["Whisk".into()],
             favorite: false,
             folder_id: None,
             description: String::new(),
@@ -2171,7 +2245,7 @@ mod tests {
             id: 4,
             title: "Soup".into(),
             servings: 2,
-            steps: String::new(),
+            steps: vec![],
             favorite: false,
             folder_id: None,
             description: String::new(),
@@ -2189,6 +2263,115 @@ mod tests {
         r.source_url = "javascript:alert(1)".into();
         let s = recipe(&sh(), &r, &[], 2, &[], None).into_string();
         assert!(!s.contains("javascript:"), "a stored address that is not http(s) is never linked");
+    }
+
+    fn flour_item(name: &str, quantity: f64, unit: &str) -> Item {
+        Item { ingredient: ing(name), quantity, unit: unit.into(), note: String::new() }
+    }
+
+    /// The text of one step as the recipe page renders it: `base` servings in the recipe, shown for `n`.
+    fn step_html(body: &str, items: &[Item], base: i64, n: i64) -> String {
+        html! { @for p in step_pieces(body, items) { (step_piece(&p, base, n)) } }.into_string()
+    }
+
+    #[test]
+    fn step_links_show_the_amount_for_the_servings_on_screen() {
+        let items = [flour_item("Flour", 200.0, "g"), flour_item("Eggs", 3.0, "pc")];
+        let link = |name: &str, amount: &str| format!(r#"<span class="ing-ref">{name} <span class="ing-amt">{amount}</span></span>"#);
+        assert_eq!(step_html("Mix {Flour} and {Eggs}.", &items, 2, 2), format!("Mix {} and {}.", link("Flour", "200 g"), link("Eggs", "3 pc")));
+        assert_eq!(step_html("{Flour}", &items, 2, 3), link("Flour", "300 g"), "scaled up");
+        assert_eq!(step_html("{Eggs}", &items, 2, 1), link("Eggs", "1.5 pc"), "scaled down, like the ingredient list");
+    }
+
+    #[test]
+    fn step_links_match_ignoring_case_and_spaces() {
+        let items = [flour_item("Free-range Eggs", 2.0, "pc")];
+        for token in ["{free-range eggs}", "{FREE-RANGE EGGS}", "{  Free-range Eggs }"] {
+            let s = step_html(token, &items, 1, 1);
+            assert!(s.starts_with(r#"<span class="ing-ref">Free-range Eggs "#), "{token}: {s}");
+        }
+    }
+
+    #[test]
+    fn step_links_use_the_first_row_of_an_ingredient() {
+        let items = [flour_item("Flour", 200.0, "g"), flour_item("Flour", 50.0, "g")];
+        let s = step_html("{Flour}", &items, 1, 1);
+        assert!(s.contains("200 g") && !s.contains("50 g"), "{s}");
+    }
+
+    #[test]
+    fn step_tokens_that_link_nothing_stay_readable() {
+        let items = [flour_item("Flour", 200.0, "g")];
+        assert_eq!(step_html("Add {Sugar} now", &items, 1, 1), "Add Sugar now", "unknown: plain text, no braces");
+        assert_eq!(step_html("Add {} now", &items, 1, 1), "Add  now");
+        assert_eq!(step_html("Add {Flour and stir", &items, 1, 1), "Add {Flour and stir", "unclosed: literal");
+        assert_eq!(step_html("a } b {x", &items, 1, 1), "a } b {x");
+        assert_eq!(step_html("{Sugar} {Flour", &items, 1, 1), "Sugar {Flour");
+        assert_eq!(step_html("no tokens\nsecond line", &items, 1, 1), "no tokens\nsecond line", "line breaks are kept for CSS");
+        assert_eq!(step_html("", &items, 1, 1), "");
+        assert_eq!(step_html("é{Sugar}ü{", &items, 1, 1), "éSugarü{", "multi-byte text around tokens");
+    }
+
+    #[test]
+    fn step_text_is_escaped_inside_and_outside_braces() {
+        let items = [flour_item("Flour", 200.0, "g"), flour_item(EVIL, 1.0, "g")];
+        let s = step_html(&format!("{EVIL} {{Flour}} {{{EVIL}}} {{<script>alert(2)</script>}}"), &items, 1, 1);
+        assert!(!s.contains("<script>"), "{s}");
+        assert!(s.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(s.contains("&lt;script&gt;alert(2)&lt;/script&gt;"), "an unknown token is escaped too");
+    }
+
+    #[test]
+    fn recipe_page_lists_the_steps_with_scaled_links() {
+        let r = Recipe {
+            id: 1,
+            title: "Cake".into(),
+            servings: 2,
+            steps: vec!["Sift the {flour}.\nStir.".into(), "Bake. {Nothing}".into()],
+            favorite: false,
+            folder_id: None,
+            description: String::new(),
+            prep_minutes: None,
+            cook_minutes: None,
+            source_url: String::new(),
+            photo_version: None,
+        };
+        let items = [flour_item("Flour", 200.0, "g")];
+        let at = |n| recipe(&sh(), &r, &items, n, &[], None).into_string();
+        let (two, six) = (at(2), at(6));
+        assert!(two.contains(r#"<span class="ing-amt">200 g</span>"#) && six.contains(r#"<span class="ing-amt">600 g</span>"#));
+        assert!(two.contains(r#"<ol class="steps">"#) && two.contains("Sift the <span"), "{two}");
+        assert!(two.contains("Stir.") && two.contains("Bake. Nothing"));
+        assert_eq!(two.matches("<li><span>").count(), 2, "a step is one list item");
+        assert!(two.contains(r#"<span class="num">2</span> steps"#), "the status line counts the blocks");
+        let none = Recipe { steps: vec![], ..r };
+        assert!(!recipe(&sh(), &none, &items, 2, &[], None).into_string().contains(r#"class="steps""#));
+    }
+
+    #[test]
+    fn step_editor_has_one_textarea_per_block_and_a_spare_without_script() {
+        let form = |steps: &[&str]| RecipeForm { steps: steps.iter().map(|s| s.to_string()).collect(), ..RecipeForm::blank(None) };
+        let page = |f: &RecipeForm| recipe_form(&sh(), "/recipes", "New recipe", f, &[ing("Flour")], None, None).into_string();
+        let editor = |s: &str| -> String { s.split_once(r#"id="step-list""#).unwrap().1.split_once("</ol>").unwrap().0.to_string() };
+
+        let s = editor(&page(&form(&["One\ntwo", "Three"])));
+        assert_eq!(s.matches(r#"name="step""#).count(), 3, "two blocks and the spare: {s}");
+        assert!(s.find("One\ntwo").unwrap() < s.find("Three").unwrap(), "in order");
+        for n in 1..=3 {
+            assert!(s.contains(&format!(r#"aria-label="Step {n}""#)), "step {n}");
+        }
+        assert_eq!(s.matches("data-spare").count(), 1);
+        // A new recipe starts with one empty block; a block the user left empty last is not followed by another.
+        assert_eq!(editor(&page(&form(&[]))).matches(r#"name="step""#).count(), 1);
+        let s = editor(&page(&form(&["One", ""])));
+        assert_eq!((s.matches(r#"name="step""#).count(), s.matches("data-spare").count()), (2, 0));
+        // Reordering, deleting and dragging only exist with script.
+        let s = page(&form(&["One"]));
+        for needle in ["step-grip js-only", "step-tools js-only", "step-add js-only", "step-link js-only"] {
+            assert!(s.contains(needle), "{needle}");
+        }
+        assert!(s.contains(r#"aria-label="Move up""#) && s.contains(r#"aria-label="Move down""#) && s.contains(r#"aria-label="Delete step""#));
+        assert!(s.contains(r#"<template id="step-tpl">"#));
     }
 
     #[test]

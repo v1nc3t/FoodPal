@@ -454,7 +454,9 @@ a.row:focus-visible { outline-offset: -2px; border-radius: 0; }
 .steps li { display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: .5rem; padding: .625rem 0; border-top: 1px solid var(--line); counter-increment: step; line-height: 1.6; overflow-wrap: anywhere; }
 .steps li:first-child { border-top: 0; }
 .steps li::before { content: counter(step); color: var(--accent-text); font: 600 var(--fs-base)/1.7 var(--mono); }
-.steps li > span { max-width: 75ch; }
+.steps li > span { max-width: 75ch; white-space: pre-line; }
+.ing-ref { padding: .0625rem .4375rem; border-radius: var(--r-sm); background: var(--accent-soft); font-weight: 600; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.ing-amt { margin-left: .125rem; color: var(--accent-text); font-weight: 600; white-space: nowrap; }
 .side-card { padding: 1.125rem; }
 .scale { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin: 0 0 1.25rem; }
 .scale > label { font-weight: 600; }
@@ -510,6 +512,54 @@ a.row:focus-visible { outline-offset: -2px; border-radius: 0; }
 .combo-opt.none { color: var(--muted); cursor: default; }
 mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--accent) 45%, transparent); color: inherit; }
 #add { margin-top: .25rem; }
+
+/* ---------- recipe form: step blocks ---------- */
+.steps-card { container: steps / inline-size; }
+.step-list { position: relative; margin: 0; padding: 0; list-style: none; }
+.step-block {
+  display: grid; grid-template-columns: auto 1.5rem minmax(0, 1fr) auto; grid-template-areas: "grip n text tools";
+  gap: .25rem .5rem; align-items: start; margin-bottom: .5rem; padding: .5rem .5rem .5rem .25rem;
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--sunken);
+}
+.step-block textarea { grid-area: text; min-height: 2.5rem; padding: .4375rem .75rem; }
+html.js .step-block textarea { resize: none; overflow: hidden; }
+.step-n { grid-area: n; display: grid; place-items: center; height: 2.5rem; color: var(--accent-text); font: 600 var(--fs-base) var(--mono); user-select: none; }
+.step-grip {
+  grid-area: grip; display: grid; place-items: center; width: 1.5rem; height: 2.5rem; border-radius: var(--r-sm); color: var(--muted);
+  cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.step-grip:hover { background: var(--hover); color: var(--text); }
+.step-tools { grid-area: tools; display: flex; align-items: center; gap: .125rem; height: 2.5rem; }
+.step-tools .btn[aria-disabled="true"] { opacity: .35; cursor: default; }
+.step-tools .btn[aria-disabled="true"]:hover { background: transparent; }
+html:not(.js) .step-block { grid-template-columns: 1.5rem minmax(0, 1fr); grid-template-areas: "n text"; }
+.step-add { margin-top: .25rem; }
+.step-link { margin-top: .75rem; padding-top: .75rem; border-top: 1px solid var(--line); }
+.step-link .hint { margin: 0 0 .5rem; }
+.step-chips { display: flex; flex-wrap: wrap; gap: .375rem; }
+.step-chips:empty { display: none; }
+.step-chip {
+  display: inline-flex; align-items: center; max-width: 100%; height: 1.875rem; padding: 0 .75rem; border: 1px solid var(--accent-line); border-radius: 999px;
+  background: var(--accent-soft); color: var(--text); font: inherit; font-size: var(--fs-sm); font-weight: 550; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: background-color .12s;
+}
+.step-chip:hover { background: color-mix(in srgb, var(--accent-soft), var(--accent) 25%); }
+/* While a block is dragged it leaves the list's flow and follows the pointer; the dashed placeholder holds its place. */
+.step-block.dragging { position: absolute; z-index: 3; left: 0; margin: 0; background: var(--raised); border-color: var(--accent-line); box-shadow: var(--pop-shadow); opacity: .9; pointer-events: none; }
+.step-ph { margin-bottom: .5rem; border: 2px dashed var(--accent-line); border-radius: var(--r); background: var(--accent-soft); }
+html.sorting, html.sorting * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduce"]) .step-ph { animation: fade .12s ease-out; }
+}
+/* A narrow card puts the buttons on the line with the number and gives the text the whole width below. */
+@container steps (max-width: 30rem) {
+  .step-block { grid-template-columns: auto 1fr auto; grid-template-areas: "grip n tools" "text text text"; }
+  .step-n { justify-content: start; }
+}
+@media (pointer: coarse) {
+  .step-grip { width: 2rem; }
+  .step-chip { height: 2.25rem; }
+}
 
 /* ---------- ingredient finder ---------- */
 .finder-help { margin: -.5rem 0 .875rem; font-size: var(--fs-sm); }
@@ -856,6 +906,8 @@ html[data-motion="reduce"] *, html[data-motion="reduce"] *::before, html[data-mo
   .ing-list li { grid-template-columns: 3.2cm minmax(0, 1fr); padding: 3pt 0; border-color: #bbb; }
   .steps li { padding: 4pt 0; border-color: #bbb; }
   .steps li::before { color: #000; }
+  .ing-ref { padding: 0; background: none; border-bottom: 1px solid #000; }
+  .ing-amt { color: #000; }
   .doc-side { margin-top: .6cm; }
   .card.side-card { padding: .25cm .45cm; border: 1px solid #888; border-radius: 4pt; background: none; position: static; }
   .macro { display: none; }
