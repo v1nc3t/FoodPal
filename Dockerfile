@@ -5,7 +5,7 @@ COPY src ./src
 RUN cargo build --release
 
 FROM debian:bookworm-slim
-# CA certificates are needed for the HTTPS calls to USDA FoodData Central and Open Food Facts.
+# CA certificates are needed for the HTTPS calls to Open Food Facts (barcode lookups).
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/target/release/foodpal /usr/local/bin/foodpal

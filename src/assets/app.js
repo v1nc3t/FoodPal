@@ -463,12 +463,23 @@
   const initFinder = () => {
     const q = $('#finder-q'), go = $('#finder-go'), status = $('#finder-status'), list = $('#finder-list'), note = $('#finder-note'), name = $('#name');
     if (!q || !go || !list) return;
-    let edited = false, active = -1, hits = [], token = 0;
+    let edited = false, active = -1, hits = [], token = 0, timer = 0;
     const isBarcode = (s) => /^[0-9]{8,14}$/.test(s);
-    const settingsLink = () => { const a = el('a', '', 'Settings'); a.href = '/settings#nutrition-data'; a.target = '_blank'; a.rel = 'noopener'; return a; };
 
     // The box follows the name field until the user types in it themselves.
-    q.addEventListener('input', () => { edited = q.value !== ''; });
+    q.addEventListener('input', () => {
+      edited = q.value !== '';
+      // Names are searched while typing (the list is bundled with the app); a barcode waits for Enter because it goes online.
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const term = q.value.trim();
+        if (term.length >= 2 && !isBarcode(term)) { search(); return; }
+        token++;
+        note.hidden = true;
+        clear();
+        say(isBarcode(term) ? 'Press Enter to look up this barcode on Open Food Facts.' : '');
+      }, 120);
+    });
     if (name) name.addEventListener('input', () => { if (!edited) q.value = name.value; });
 
     const setActive = (i) => {
@@ -500,6 +511,7 @@
 
     const fmt = (v) => String(Math.round(v * 10) / 10);
     const pick = (h) => {
+      clearTimeout(timer);
       for (const k of ['kcal', 'protein', 'fat', 'carbs']) { const f = $('#' + k); if (f) f.value = fmt(h[k]); }
       if (h.source === 'Open Food Facts') {
         if (name && !name.value.trim() && h.name) name.value = h.name;
@@ -515,6 +527,8 @@
 
     const show = (found) => {
       hits = found;
+      active = -1;
+      q.removeAttribute('aria-activedescendant');
       list.removeAttribute('aria-busy');
       list.replaceChildren(...found.map((h, n) => {
         const li = el('li', 'hit');
@@ -536,13 +550,13 @@
     };
 
     const search = async () => {
+      clearTimeout(timer);
       const term = q.value.trim();
       const mine = ++token;
       note.hidden = true;
-      clear();
-      if (!term) { say('Type a name or a barcode first.'); return; }
+      if (!term) { clear(); say('Type a name or a barcode first.'); return; }
       const barcode = isBarcode(term);
-      busy(barcode ? 'Looking up the barcode on Open Food Facts…' : 'Searching USDA FoodData Central…');
+      if (barcode) { clear(); busy('Looking up the barcode on Open Food Facts…'); }
       try {
         let found;
         if (barcode) {
@@ -552,12 +566,11 @@
           if (!r.ok) throw new Error(String(r.status));
           found = [{ ...(await r.json()), source: 'Open Food Facts' }];
         } else {
+          // Offline and instant, so the old list stays until the new one replaces it.
           const r = await fetch('/api/lookup?q=' + encodeURIComponent(term));
           if (mine !== token) return;
-          if (r.status === 429) { clear(); say('Lookup limit reached. Add your own API key in ', settingsLink(), ', or enter the values by hand.'); return; }
-          if (r.status === 403) { clear(); say('USDA rejected the API key. Check ', settingsLink(), '.'); return; }
           if (!r.ok) throw new Error(String(r.status));
-          found = (await r.json()).map((h) => ({ ...h, source: 'USDA' }));
+          found = (await r.json()).map((h) => ({ ...h, source: 'Livsmedelsverket' }));
         }
         if (mine !== token) return;
         show(found);

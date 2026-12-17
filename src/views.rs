@@ -1194,7 +1194,7 @@ pub fn ingredient_form(
                     h2 id="finder-title" { (icon("search")) "Find nutrition data" }
                 }
                 p.muted.finder-help id="finder-help" {
-                    "Type a name to search USDA FoodData Central, or a barcode (8 to 14 digits) to look it up on Open Food Facts."
+                    "Type a food name to search the Swedish Food Agency database (about 2,600 foods, works offline), or a barcode (8\u{2013}14 digits) to look it up on Open Food Facts."
                 }
                 div.finder-bar {
                     label.search.big {
@@ -1297,16 +1297,13 @@ fn setting_row(id: &str, title: &str, desc: &str, control: Html) -> Html {
     }
 }
 
-/// `source` says where the active USDA key comes from; `masked` is its masked form (never the key itself).
-/// `saved` is true when the key comes from the database, which is what "Remove" deletes.
-pub fn settings(
-    sh: &Shell,
-    source: &str,
-    masked: Option<&str>,
-    saved: bool,
-    notice_msg: Option<&str>,
-    error: Option<&str>,
-) -> Html {
+/// "about 2,600": the food count rounded to hundreds, with a thousands separator.
+fn about_count(n: usize) -> String {
+    let n = (n + 50) / 100 * 100;
+    if n >= 1000 { format!("{},{:03}", n / 1000, n % 1000) } else { n.to_string() }
+}
+
+pub fn settings(sh: &Shell) -> Html {
     let mut page = Page::new("Settings", Active::Settings);
     page.crumbs.push(("Settings".into(), None));
     page.width = "settings-width";
@@ -1315,8 +1312,6 @@ pub fn settings(
         header.pagehead {
             div.ph-title { span.ph-ico { (icon("settings")) } div { h1 { "Settings" } p.muted { "Saved on this server and applied everywhere." } } }
         }
-        (alert(error))
-        @if let Some(m) = notice_msg { (notice("success", m)) }
         div.settings {
             nav.settings-nav aria-label="Settings sections" {
                 a href="#appearance" { (icon("palette")) "Appearance" }
@@ -1346,29 +1341,26 @@ pub fn settings(
                         div.setting-save.no-js-only { button.btn.primary type="submit" { "Save appearance" } }
                     }
                 }
-                section.card id="nutrition-data" aria-labelledby="usda-title" {
-                    h2 id="usda-title" { "Nutrition data" }
-                    p {
-                        "Looking up nutrition by name uses USDA FoodData Central. Without a key of your own it shares the public DEMO_KEY (about 30 lookups per hour). "
-                        "Get a free key at "
-                        a href="https://fdc.nal.usda.gov/api-key-signup" rel="noopener" target="_blank" { "fdc.nal.usda.gov/api-key-signup" }
-                        "."
-                    }
-                    p.key-status {
-                        span.muted { "Active key" } strong { (source) }
-                        @if let Some(m) = masked { span.mask { (m) } }
-                    }
-                    form method="post" action="/settings" {
-                        div.field {
-                            label for="usda_api_key" { "API key" }
-                            div.field-row {
-                                input id="usda_api_key" name="usda_api_key" type="password" autocomplete="off" maxlength="100" required placeholder="Paste your API key";
-                                button.btn.primary type="submit" { "Save and test" }
+                section.card id="nutrition-data" aria-labelledby="nutrition-data-h" {
+                    h2 id="nutrition-data-h" { "Nutrition data" }
+                    p.muted { "Where the values in the ingredient form come from. Nothing to set up." }
+                    dl.about {
+                        div {
+                            dt { "Food names" }
+                            dd {
+                                a href=(FOOD_DATA_URL) rel="noopener" target="_blank" { "Livsmedelsverket" } " (Swedish Food Agency)"
+                                " \u{b7} " "about " (about_count(nutrition::food_count())) " foods, searched offline"
+                                " \u{b7} " "data version " span.mono { (nutrition::food_data_version()) }
+                                " \u{b7} " a href=(CC_BY_URL) rel="noopener" target="_blank" { "CC\u{a0}BY\u{a0}4.0" }
                             }
                         }
-                    }
-                    @if saved {
-                        div.actions { (action_form("/settings/remove", "danger sm", "trash", "Remove saved key", false, Some(("Remove the saved API key?", "Remove key")))) }
+                        div {
+                            dt { "Barcodes" }
+                            dd {
+                                a href=(OFF_URL) rel="noopener" target="_blank" { "Open Food Facts" } " (needs internet)"
+                                " \u{b7} " a href=(ODBL_URL) rel="noopener" target="_blank" { "ODbL" }
+                            }
+                        }
                     }
                 }
                 section.card id="about" aria-labelledby="about-h" {
@@ -1378,10 +1370,15 @@ pub fn settings(
                         div {
                             dt { "Food data" }
                             dd {
-                                a href="https://fdc.nal.usda.gov/" rel="noopener" target="_blank" { "USDA FoodData Central" }
-                                " (public domain) for lookups by name, "
-                                a href="https://world.openfoodfacts.org/" rel="noopener" target="_blank" { "Open Food Facts" }
-                                " (ODbL) for barcodes."
+                                "Food composition data: "
+                                a href=(FOOD_DATA_URL) rel="noopener" target="_blank" { "Livsmedelsverket" }
+                                " (Swedish Food Agency), "
+                                a href=(CC_BY_URL) rel="noopener" target="_blank" { "CC\u{a0}BY\u{a0}4.0" }
+                                ". Barcodes: "
+                                a href=(OFF_URL) rel="noopener" target="_blank" { "Open Food Facts" }
+                                ", "
+                                a href=(ODBL_URL) rel="noopener" target="_blank" { "ODbL" }
+                                "."
                             }
                         }
                         div { dt { "Allergens" } dd { "Allergen data is entered by you or comes from Open Food Facts and can be incomplete. Always check the product label." } }
@@ -1392,6 +1389,11 @@ pub fn settings(
     };
     layout(sh, page, body)
 }
+
+const FOOD_DATA_URL: &str = "https://www.livsmedelsverket.se/en/about-us/open-data/food-composition-data/";
+const CC_BY_URL: &str = "https://creativecommons.org/licenses/by/4.0/";
+const OFF_URL: &str = "https://world.openfoodfacts.org/";
+const ODBL_URL: &str = "https://opendatacommons.org/licenses/odbl/1-0/";
 
 // ---------- errors ----------
 
@@ -1530,10 +1532,6 @@ mod tests {
             "folder form",
         );
         assert_escaped(error_page(&sh, "Oops", EVIL), "error page");
-        assert_escaped(
-            settings(&sh, EVIL, Some(EVIL), true, Some(EVIL), Some(EVIL)),
-            "settings",
-        );
         let in_folder = ListQuery {
             scope: Scope::Folder(1),
             ..Default::default()

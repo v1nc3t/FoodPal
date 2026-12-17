@@ -1,8 +1,9 @@
-//! Units, scaling, nutrition totals and the USDA FoodData Central / Open Food Facts lookups.
+//! Units, scaling, nutrition totals, the bundled Livsmedelsverket food list and the Open Food Facts barcode lookup.
 
 use crate::db::{Item, known_allergens};
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 pub const UNITS: [&str; 8] = ["g", "kg", "ml", "l", "tsp", "tbsp", "cup", "pc"];
@@ -90,31 +91,108 @@ pub fn client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-const USDA_SEARCH: &str = "https://api.nal.usda.gov/fdc/v1/foods/search";
+// ---------- bundled food list (Livsmedelsverket) ----------
 
-/// Search USDA FoodData Central (public domain). Returns at most 5 hits.
-/// A rate limit (429) or a rejected key (401/403) comes back as an error with that `status()`.
-pub async fn lookup(client: &reqwest::Client, api_key: &str, q: &str) -> reqwest::Result<Vec<Hit>> {
-    let v: Value = client
-        .get(USDA_SEARCH)
-        .query(&[("query", q), ("dataType", "Foundation,SR Legacy"), ("pageSize", "10"), ("api_key", api_key)])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    Ok(parse_usda(&v))
+/// One food of the bundled Swedish Food Agency list; nutrition per 100 g.
+struct Food {
+    name: String,
+    lower: String,
+    kcal: f64,
+    protein: f64,
+    fat: f64,
+    carbs: f64,
 }
 
-/// One minimal USDA search to test an API key. Errors like `lookup`'s: a rejected key has `status()` 401/403.
-pub async fn test_key(client: &reqwest::Client, api_key: &str) -> reqwest::Result<()> {
-    client
-        .get(USDA_SEARCH)
-        .query(&[("query", "apple"), ("pageSize", "1"), ("api_key", api_key)])
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(())
+struct FoodList {
+    /// "YYYY-MM-DD" from the file's comment line, or "unknown".
+    version: String,
+    foods: Vec<Food>,
+}
+
+/// `src/assets/foods.tsv`, written by `tools/fetch_food_data.py`; parsed on first use.
+static FOODS: LazyLock<FoodList> = LazyLock::new(|| parse_foods(include_str!("assets/foods.tsv")));
+
+/// Number of foods in the bundled list.
+pub fn food_count() -> usize {
+    FOODS.foods.len()
+}
+
+/// Version date ("YYYY-MM-DD") of the bundled Livsmedelsverket data.
+pub fn food_data_version() -> &'static str {
+    &FOODS.version
+}
+
+/// Parses the TSV: `#` lines are comments (one carries "Data version YYYY-MM-DD"), and every line that is not
+/// name + four non-negative numbers is skipped, which also drops the `name kcal ...` header.
+fn parse_foods(text: &str) -> FoodList {
+    let mut list = FoodList { version: "unknown".into(), foods: Vec::new() };
+    for line in text.lines() {
+        if let Some(comment) = line.strip_prefix('#') {
+            let date = comment.split_once("Data version ").and_then(|(_, rest)| rest.get(..10));
+            if let Some(date) = date.filter(|d| d.bytes().all(|b| b.is_ascii_digit() || b == b'-')) {
+                list.version = date.into();
+            }
+            continue;
+        }
+        let [name, kcal, protein, fat, carbs] = line.split('\t').collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        let num = |s: &str| s.trim().parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0);
+        let (Some(kcal), Some(protein), Some(fat), Some(carbs)) = (num(kcal), num(protein), num(fat), num(carbs)) else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.is_empty() {
+            list.foods.push(Food { name: name.into(), lower: name.to_lowercase(), kcal, protein, fat, carbs });
+        }
+    }
+    list
+}
+
+const MAX_HITS: usize = 8;
+
+/// Search the bundled food list by name, offline. Every word of the query must occur in the name (case-insensitive).
+/// Best first: the exact name, names starting with the query, names with every word at a word start, the rest;
+/// then shorter names, then alphabetical. At most 8 hits; a blank query finds nothing.
+pub fn search(q: &str) -> Vec<Hit> {
+    search_in(&FOODS.foods, q)
+}
+
+fn search_in(foods: &[Food], q: &str) -> Vec<Hit> {
+    let q = q.to_lowercase();
+    let words: Vec<&str> = q.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let phrase = words.join(" ");
+    let mut found: Vec<(u8, &Food)> = foods
+        .iter()
+        .filter(|f| words.iter().all(|w| f.lower.contains(w)))
+        .map(|f| {
+            let rank = if f.lower == phrase {
+                0
+            } else if f.lower.starts_with(&phrase) {
+                1
+            } else if words.iter().all(|w| at_word_start(&f.lower, w)) {
+                2
+            } else {
+                3
+            };
+            (rank, f)
+        })
+        .collect();
+    found.sort_by_cached_key(|&(rank, f)| (rank, f.lower.chars().count(), f.lower.as_str()));
+    found
+        .into_iter()
+        .take(MAX_HITS)
+        .map(|(_, f)| Hit { name: f.name.clone(), kcal: f.kcal, protein: f.protein, fat: f.fat, carbs: f.carbs, ..Hit::default() })
+        .collect()
+}
+
+/// True if `word` occurs in `hay` right after a non-letter-or-digit (or at the start).
+fn at_word_start(hay: &str, word: &str) -> bool {
+    hay.match_indices(word)
+        .any(|(i, _)| hay[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric()))
 }
 
 /// Look up a product on Open Food Facts (data under ODbL). None if the barcode is unknown.
@@ -135,34 +213,6 @@ fn num(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str()?.trim().parse().ok())
         .filter(|x| x.is_finite() && *x >= 0.0)
-}
-
-/// Foods with calories; nutrients are picked by USDA nutrient number.
-fn parse_usda(v: &Value) -> Vec<Hit> {
-    v["foods"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|f| {
-            let name = f["description"].as_str()?.trim();
-            let get = |number: &str| {
-                let n = f["foodNutrients"].as_array()?.iter().find(|n| n["nutrientNumber"] == number)?;
-                num(&n["value"])
-            };
-            // Foundation foods usually have no 208; fall back to the Atwater energy values.
-            let kcal = get("208").or_else(|| get("957")).or_else(|| get("958"))?;
-            let or0 = |number: &str| get(number).unwrap_or(0.0);
-            (!name.is_empty()).then(|| Hit {
-                name: name.to_string(),
-                kcal,
-                protein: or0("203"),
-                fat: or0("204"),
-                carbs: or0("205"),
-                allergens: Vec::new(),
-            })
-        })
-        .take(5)
-        .collect()
 }
 
 /// Maps an Open Food Facts allergen tag ("en:soybeans") to our key; None for unknown tags.
@@ -266,45 +316,102 @@ mod tests {
         Hit { name: name.into(), kcal, protein, fat, carbs, allergens: Vec::new() }
     }
 
-    /// Trimmed from a real `foods/search?query=banana` / `query=chicken breast` response (DEMO_KEY, dataType Foundation,SR Legacy).
-    const USDA_SAMPLE: &str = r#"{"foods": [
-        {"description": "Bananas, raw", "dataType": "SR Legacy", "foodNutrients": [
-            {"nutrientNumber": "205", "unitName": "G", "value": 22.8}, {"nutrientNumber": "208", "unitName": "KCAL", "value": 89.0},
-            {"nutrientNumber": "203", "unitName": "G", "value": 1.09}, {"nutrientNumber": "204", "unitName": "G", "value": 0.33}]},
-        {"description": "Chicken, breast, boneless, skinless, raw", "dataType": "Foundation", "foodNutrients": [
-            {"nutrientNumber": "204", "unitName": "G", "value": 1.93}, {"nutrientNumber": "203", "unitName": "G", "value": 22.5},
-            {"nutrientNumber": "205", "unitName": "G", "value": 0.0}, {"nutrientNumber": "957", "unitName": "KCAL", "value": 106},
-            {"nutrientNumber": "958", "unitName": "KCAL", "value": 112}]},
-        {"description": "Lunchmeat, chicken breast, sliced", "dataType": "Foundation", "foodNutrients": [
-            {"nutrientNumber": "204", "unitName": "G", "value": 2.46}, {"nutrientNumber": "203", "unitName": "G", "value": 16.4},
-            {"nutrientNumber": "205", "unitName": "G", "value": 3.1}, {"nutrientNumber": "957", "unitName": "KCAL", "value": 100}]}]}"#;
-
-    #[test]
-    fn usda_parsing() {
-        let v: Value = serde_json::from_str(USDA_SAMPLE).unwrap();
-        assert_eq!(
-            parse_usda(&v),
-            vec![
-                hit("Bananas, raw", 89.0, 1.09, 0.33, 22.8),
-                hit("Chicken, breast, boneless, skinless, raw", 106.0, 22.5, 1.93, 0.0), // 957 beats 958
-                hit("Lunchmeat, chicken breast, sliced", 100.0, 16.4, 2.46, 3.1),
-            ]
-        );
+    fn tsv(lines: &[&str]) -> String {
+        lines.join("\n")
     }
 
     #[test]
-    fn usda_skips_foods_without_kcal_and_caps_at_five() {
-        let v = json!({"foods": [
-            {"description": "No energy", "foodNutrients": [{"nutrientNumber": "203", "value": 1}]},
-            {"description": "Only 958", "foodNutrients": [{"nutrientNumber": "958", "value": 50}]},
-            {"description": " ", "foodNutrients": [{"nutrientNumber": "208", "value": 50}]},
-            {"foodNutrients": [{"nutrientNumber": "208", "value": 50}]},
-            {"description": "Water", "foodNutrients": [{"nutrientNumber": "208", "value": 0}]},
-        ]});
-        assert_eq!(parse_usda(&v), vec![hit("Only 958", 50.0, 0.0, 0.0, 0.0), hit("Water", 0.0, 0.0, 0.0, 0.0)]);
-        let many = json!({"foods": (0..9).map(|i| json!({"description": format!("F{i}"), "foodNutrients": [{"nutrientNumber": "208", "value": i}]})).collect::<Vec<_>>()});
-        assert_eq!(parse_usda(&many).len(), 5);
-        assert!(parse_usda(&json!({})).is_empty());
+    fn food_list_parsing() {
+        let list = parse_foods(&tsv(&[
+            "# Source: Livsmedelsverket. Data version 2026-06-29, fetched 2026-12-17.",
+            "name\tkcal\tprotein\tfat\tcarbs",
+            "Banana\t95\t1.2\t0.3\t20.9",
+            "  Olive oil \t884\t0\t100\t0",
+            "Too few columns\t10\t1",
+            "Too many columns\t10\t1\t1\t1\t1",
+            "Not a number\tabc\t1\t1\t1",
+            "Negative\t-5\t1\t1\t1",
+            "\t10\t1\t1\t1",
+            "",
+            "# another comment\tis ignored",
+            "Water\t0\t0\t0\t0",
+        ]));
+        assert_eq!(list.version, "2026-06-29");
+        let names: Vec<_> = list.foods.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Banana", "Olive oil", "Water"]);
+        let banana = &list.foods[0];
+        assert_eq!((banana.kcal, banana.protein, banana.fat, banana.carbs), (95.0, 1.2, 0.3, 20.9));
+        assert_eq!(banana.lower, "banana");
+
+        let none = parse_foods("# no version here\nname\tkcal\tprotein\tfat\tcarbs\n");
+        assert_eq!((none.version.as_str(), none.foods.len()), ("unknown", 0));
+        assert_eq!(parse_foods("# Data version 20x6\n").version, "unknown");
+        assert!(parse_foods("").foods.is_empty());
+    }
+
+    fn fixture() -> FoodList {
+        parse_foods(&tsv(&[
+            "Banana bread\t300\t5\t10\t45",
+            "Dried banana\t340\t3\t1\t80",
+            "Banana\t95\t1.2\t0.3\t20.9",
+            "Plantain, banana type\t120\t1\t0\t30",
+            "Olive, green\t145\t1\t15\t4",
+            "Oil, olive\t884\t0\t100\t0",
+            "Olive oil\t884\t0\t100\t0",
+            "Rapeseed oil\t884\t0\t100\t0",
+            "Extra virgin olive oil\t884\t0\t100\t0",
+        ]))
+    }
+
+    fn names(foods: &[Food], q: &str) -> Vec<String> {
+        search_in(foods, q).into_iter().map(|h| h.name).collect()
+    }
+
+    #[test]
+    fn search_ranking() {
+        let f = fixture().foods;
+        // Exact name, then names starting with the query (shorter first), then word starts, then the rest.
+        assert_eq!(names(&f, "banana"), ["Banana", "Banana bread", "Dried banana", "Plantain, banana type"]);
+        // Case does not matter, nor does extra whitespace.
+        assert_eq!(names(&f, "BANANA"), names(&f, "banana"));
+        assert_eq!(names(&f, "  Banana  "), names(&f, "banana"));
+        // Every word must occur, in any order.
+        assert_eq!(names(&f, "olive oil"), ["Olive oil", "Oil, olive", "Extra virgin olive oil"]);
+        assert_eq!(names(&f, "oil olive"), ["Olive oil", "Oil, olive", "Extra virgin olive oil"]); // same rank: shorter first
+        // Substrings inside a word match, but rank after word starts.
+        assert_eq!(names(&f, "nana"), ["Banana", "Banana bread", "Dried banana", "Plantain, banana type"]);
+        assert_eq!(names(&f, "oil")[0], "Oil, olive");
+        assert!(names(&f, "pizza").is_empty());
+        assert!(names(&f, "banana pizza").is_empty());
+    }
+
+    #[test]
+    fn search_blank_cap_and_fields() {
+        let f = fixture().foods;
+        assert!(search_in(&f, "").is_empty());
+        assert!(search_in(&f, "  \t ").is_empty());
+
+        let many = parse_foods(&(0..20).map(|i| format!("Apple {i:02}\t50\t0\t0\t12")).collect::<Vec<_>>().join("\n")).foods;
+        let hits = names(&many, "apple");
+        assert_eq!(hits.len(), 8);
+        assert_eq!(hits[0], "Apple 00"); // same length: alphabetical
+
+        let hit = &search_in(&f, "banana")[0];
+        assert_eq!(*hit, Hit { name: "Banana".into(), kcal: 95.0, protein: 1.2, fat: 0.3, carbs: 20.9, allergens: Vec::new() });
+    }
+
+    #[test]
+    fn bundled_food_list() {
+        assert!(food_count() > 2000, "{} foods", food_count());
+        assert!(food_data_version().len() == 10 && food_data_version().starts_with("20"), "{}", food_data_version());
+        assert!(FOODS.foods.iter().all(|f| !f.name.is_empty() && f.kcal < 1000.0 && f.protein + f.fat + f.carbs < 150.0));
+
+        let banana = search("banana");
+        assert_eq!(banana[0].name, "Banana");
+        assert!(banana[0].kcal > 50.0 && banana[0].kcal < 150.0, "{:?}", banana[0]);
+        let oil = search("olive oil");
+        assert!(!oil.is_empty() && oil.iter().all(|h| h.name.to_lowercase().contains("olive") && h.name.to_lowercase().contains("oil")));
+        assert!(search("BANANA") == banana && search("").is_empty());
     }
 
     #[test]

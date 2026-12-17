@@ -167,8 +167,12 @@ pub fn init(c: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS recipe_folder ON recipe(folder_id)",
         [],
     )?;
+    // Nutrition lookups need no key any more: drop one saved by an earlier version so no stale secret stays in the file.
+    delete_setting(c, OLD_KEY_SETTING)?;
     Ok(())
 }
+
+const OLD_KEY_SETTING: &str = "usda_api_key";
 
 pub fn is_constraint(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation)
@@ -635,6 +639,17 @@ mod tests {
             ["gluten", "eggs", "milk"]
         );
         assert!(recipe_allergens(&[]).is_empty());
+    }
+
+    #[test]
+    fn init_removes_the_key_saved_by_earlier_versions() {
+        let c = mem();
+        set_setting(&c, OLD_KEY_SETTING, "0123456789abcdef").unwrap();
+        set_setting(&c, "theme", "dark").unwrap();
+        init(&c).unwrap(); // what opening the database does on every start
+        assert_eq!(setting(&c, OLD_KEY_SETTING).unwrap(), None);
+        assert_eq!(setting(&c, "theme").unwrap().as_deref(), Some("dark"));
+        init(&c).unwrap(); // nothing left to delete is fine
     }
 
     #[test]
