@@ -1,6 +1,6 @@
 /* FoodPal: progressive enhancement. Every page works without this file; it adds the drawer, the confirm dialog,
-   live appearance settings, the ingredient combobox, live filtering, the nutrition finder, the shopping list's
-   check boxes and copy button, photo uploads and the print buttons.
+   live appearance settings, styled dropdowns, the ingredient combobox, live filtering, the nutrition finder, the
+   shopping list's check boxes and copy button, photo uploads and the print buttons.
    User data is only ever written with textContent / attributes, never innerHTML. */
 (() => {
   'use strict';
@@ -187,7 +187,7 @@
       if (s) s.focus();
     });
     $$('details.menu.rename, details.menu.move-menu').forEach((d) => {
-      d.addEventListener('toggle', () => { if (d.open) { const f = $('input, select', d); if (f) { f.focus(); if (f.select) f.select(); } } });
+      d.addEventListener('toggle', () => { if (d.open) { const f = $('input, .dd-trigger', d) || $('select', d); if (f) { f.focus(); if (f.select) f.select(); } } });
     });
     $$('details.menu').forEach((d) => {
       d.addEventListener('focusout', (e) => { if (e.relatedTarget && !d.contains(e.relatedTarget)) d.open = false; });
@@ -212,7 +212,7 @@
     document.addEventListener('keydown', (e) => {
       if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
       const t = e.target;
-      if (t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.matches('[role=combobox]'))) return;
       const input = $('.toolbar .search input');
       if (input) { e.preventDefault(); input.focus(); input.select(); }
     });
@@ -250,6 +250,275 @@
     input.addEventListener('input', apply);
     form.addEventListener('submit', (e) => { e.preventDefault(); apply(); });
     if (input.value) apply();
+  };
+
+  // ---------- dropdowns: every <select> becomes a button and a listbox ----------
+  // The real select stays in the page, hidden: it is what the form submits, and it gets `input` and `change` events when
+  // the value changes. Setting select.value from script updates the button. Without script the native select is used.
+  // Pattern: ARIA select-only combobox (button role=combobox, ul role=listbox, aria-activedescendant).
+  let ddOpen = null; // the one dropdown that is open: { close, owns(node) }
+  let ddSeq = 0;
+  const valueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+  const indexDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex');
+
+  const enhanceSelect = (sel) => {
+    if (sel.dataset.dd || sel.multiple || sel.size > 1 || sel.closest('[data-combo]')) return;
+    sel.dataset.dd = '1';
+    let wrap = sel.parentElement;
+    if (!wrap.classList.contains('select')) {
+      wrap = el('div', 'select');
+      sel.replaceWith(wrap);
+      wrap.append(sel, svg('chevron-down'));
+    }
+    const base = 'dd-' + (++ddSeq);
+    const trigger = el('button', 'dd-trigger');
+    trigger.type = 'button';
+    trigger.setAttribute('role', 'combobox');
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', base + '-list');
+    // The label's `for` points at the id, so the id moves to the button: clicking the label focuses and opens it.
+    if (sel.id) { trigger.id = sel.id; sel.removeAttribute('id'); } else trigger.id = base;
+    const value = el('span', 'dd-value');
+    trigger.append(value);
+    const list = el('ul', 'dd-list');
+    list.id = base + '-list';
+    list.setAttribute('role', 'listbox');
+    list.hidden = true;
+    sel.classList.add('dd-native');
+    sel.tabIndex = -1;
+    sel.setAttribute('aria-hidden', 'true');
+    sel.after(trigger);
+    wrap.append(list);
+    const labels = Array.from(trigger.labels || []);
+    const name = labels.map((l) => l.textContent.trim()).join(' ') || sel.getAttribute('aria-label') || '';
+    if (!labels.length && name) trigger.setAttribute('aria-label', name);
+    if (name) list.setAttribute('aria-label', name);
+
+    let items = [], active = -1, typed = '', typedTimer = 0;
+    const isOpen = () => !list.hidden;
+    const firstEnabled = () => items.findIndex((it) => !it.opt.disabled);
+    const lastEnabled = () => items.map((it) => !it.opt.disabled).lastIndexOf(true);
+    const step = (from, dir) => {
+      for (let i = from + dir; i >= 0 && i < items.length; i += dir) if (!items[i].opt.disabled) return i;
+      return from;
+    };
+
+    const makeOption = (opt) => {
+      const li = el('li', 'dd-opt');
+      li.id = `${base}-o${items.length}`;
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', String(opt.selected));
+      if (opt.disabled) li.setAttribute('aria-disabled', 'true');
+      const text = el('span', 'dd-text', opt.label || opt.text || '\u00a0');
+      li.append(text, svg('check'));
+      items.push({ opt, li, text });
+      return li;
+    };
+    const render = () => {
+      const was = items[active] && items[active].opt;
+      items = [];
+      const nodes = Array.from(sel.children).map((child) => {
+        if (child.tagName !== 'OPTGROUP') return makeOption(child);
+        const group = el('li', 'dd-grp'), inner = el('ul'), head = el('li', 'dd-group', child.label);
+        group.setAttribute('role', 'presentation');
+        head.id = `${base}-g${items.length}`;
+        head.setAttribute('role', 'presentation');
+        inner.setAttribute('role', 'group');
+        inner.setAttribute('aria-labelledby', head.id);
+        inner.append(head, ...Array.from(child.children).map(makeOption));
+        group.append(inner);
+        return group;
+      });
+      list.replaceChildren(...nodes);
+      active = was ? items.findIndex((it) => it.opt === was) : -1;
+      if (active >= 0) items[active].li.classList.add('active');
+    };
+    const sync = () => {
+      const o = sel.selectedOptions[0];
+      value.textContent = o ? (o.label || o.text) : '';
+      trigger.disabled = sel.disabled;
+      if (isOpen()) render();
+    };
+
+    const setActive = (i, how = 'nearest') => {
+      if (items[active]) items[active].li.classList.remove('active');
+      active = i;
+      const it = items[i];
+      if (!it) { trigger.removeAttribute('aria-activedescendant'); return; }
+      it.li.classList.add('active');
+      trigger.setAttribute('aria-activedescendant', it.li.id);
+      // Scroll the list itself; scrollIntoView would also move the page.
+      const top = it.li.offsetTop, bottom = top + it.li.offsetHeight;
+      if (how === 'center') list.scrollTop = top - (list.clientHeight - it.li.offsetHeight) / 2;
+      else if (top < list.scrollTop + 4) list.scrollTop = top - 4;
+      else if (bottom > list.scrollTop + list.clientHeight - 4) list.scrollTop = bottom - list.clientHeight + 4;
+    };
+
+    // Below the button when there is room, above it when there is not; scrolls instead of running off the screen.
+    const place = () => {
+      list.classList.remove('up');
+      list.style.maxHeight = list.style.left = '';
+      const t = trigger.getBoundingClientRect();
+      const bar = $('.statusbar'), head = $('.toolbar');
+      const floor = Math.min(innerHeight, bar ? bar.getBoundingClientRect().top : innerHeight) - 8;
+      const ceil = Math.max(0, head ? head.getBoundingClientRect().bottom : 0) + 8;
+      const below = floor - t.bottom - 4, above = t.top - ceil - 4;
+      const want = list.scrollHeight + 2;
+      const up = want > below && above > below;
+      list.classList.toggle('up', up);
+      const room = up ? above : below;
+      if (want > room) list.style.maxHeight = Math.max(room, 96) + 'px';
+      // Keep it inside the page sideways, whatever the width of the button.
+      const vw = document.documentElement.clientWidth, w = list.offsetWidth;
+      let dx = 0;
+      if (t.left + w > vw - 8) dx = vw - 8 - (t.left + w);
+      if (t.left + dx < 8) dx = 8 - t.left;
+      if (dx) list.style.left = dx + 'px';
+      items.forEach((it) => { it.li.title = it.text.scrollWidth > it.text.clientWidth ? it.text.textContent : ''; });
+    };
+
+    const close = () => {
+      if (!isOpen()) return;
+      list.hidden = true;
+      wrap.classList.remove('open');
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.removeAttribute('aria-activedescendant');
+      if (items[active]) items[active].li.classList.remove('active');
+      active = -1;
+      typed = '';
+      if (ddOpen === api) ddOpen = null;
+    };
+    const open = () => {
+      if (isOpen() || trigger.disabled) return;
+      if (ddOpen) ddOpen.close();
+      sync();
+      render();
+      list.hidden = false;
+      wrap.classList.add('open');
+      trigger.setAttribute('aria-expanded', 'true');
+      ddOpen = api;
+      place();
+      const cur = items.findIndex((it) => it.opt.selected && !it.opt.disabled);
+      setActive(cur >= 0 ? cur : firstEnabled(), 'center');
+    };
+    const commit = (i) => {
+      const it = items[i];
+      const to = it && !it.opt.disabled && !it.opt.selected ? it.opt.index : -1;
+      close(); // first: the list's nodes must stay in the page while the click that chose one bubbles up
+      if (to < 0) return;
+      indexDesc.set.call(sel, to);
+      sync();
+      sel.dispatchEvent(new Event('input', { bubbles: true }));
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    // Typing letters jumps to the next option that starts with them (the same letter again cycles).
+    const typeahead = (ch) => {
+      clearTimeout(typedTimer);
+      typed += ch.toLowerCase();
+      typedTimer = setTimeout(() => { typed = ''; }, 600);
+      const same = [...typed].every((c) => c === typed[0]);
+      const needle = same ? typed[0] : typed;
+      const from = Math.max(active, 0);
+      const order = items.map((_, i) => i);
+      const rotated = same ? [...order.slice(from + 1), ...order.slice(0, from + 1)] : [...order.slice(from), ...order.slice(0, from)];
+      const hit = rotated.find((i) => !items[i].opt.disabled && (items[i].opt.label || items[i].opt.text).trim().toLowerCase().startsWith(needle));
+      if (hit !== undefined) setActive(hit);
+    };
+
+    trigger.addEventListener('click', () => {
+      if (isOpen()) close(); else open();
+      trigger.focus({ preventScroll: true });
+    });
+    trigger.addEventListener('keyup', (e) => { if (e.key === ' ') e.preventDefault(); }); // no second click from Space (Firefox)
+    trigger.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey) return;
+      const k = e.key;
+      if (!isOpen()) {
+        if (['ArrowDown', 'ArrowUp', 'Enter', ' ', 'Home', 'End'].includes(k)) {
+          e.preventDefault();
+          open();
+          if (k === 'Home') setActive(firstEnabled()); else if (k === 'End') setActive(lastEnabled());
+        } else if (k.length === 1 && !e.altKey) {
+          e.preventDefault();
+          open();
+          typeahead(k);
+        }
+        return;
+      }
+      switch (k) {
+        case 'ArrowDown': e.preventDefault(); setActive(step(active, 1)); break;
+        case 'ArrowUp':
+          e.preventDefault();
+          if (e.altKey) commit(active); else setActive(step(active, -1));
+          break;
+        case 'Home': e.preventDefault(); setActive(firstEnabled()); break;
+        case 'End': e.preventDefault(); setActive(lastEnabled()); break;
+        case 'PageDown': case 'PageUp': {
+          e.preventDefault();
+          const n = Math.max(1, Math.floor(list.clientHeight / (items[0] ? items[0].li.offsetHeight : 36)) - 1);
+          let i = active;
+          for (let c = 0; c < n; c++) i = step(i, k === 'PageDown' ? 1 : -1);
+          setActive(i);
+          break;
+        }
+        case 'Enter': e.preventDefault(); commit(active); break;
+        case ' ':
+          e.preventDefault();
+          if (typed) typeahead(' '); else commit(active);
+          break;
+        case 'Escape': e.preventDefault(); e.stopPropagation(); close(); break; // leaves a surrounding menu open
+        case 'Tab': commit(active); break; // like a native select: take the highlighted option and move on
+        default:
+          if (k.length === 1 && !e.altKey) { e.preventDefault(); typeahead(k); }
+      }
+    });
+    trigger.addEventListener('blur', close);
+
+    // The list never takes focus: the button keeps it, so the keyboard keeps working.
+    list.addEventListener('mousedown', (e) => e.preventDefault());
+    list.addEventListener('mousemove', (e) => {
+      const li = e.target instanceof Element && e.target.closest('.dd-opt');
+      const i = items.findIndex((it) => it.li === li);
+      if (i >= 0 && i !== active && !items[i].opt.disabled) setActive(i);
+    });
+    list.addEventListener('click', (e) => {
+      const li = e.target instanceof Element && e.target.closest('.dd-opt');
+      const i = items.findIndex((it) => it.li === li);
+      if (i < 0 || items[i].opt.disabled) return;
+      commit(i);
+      trigger.focus({ preventScroll: true });
+    });
+
+    // Keep the button in step with the real select: script setting .value or .selectedIndex, options added or changed,
+    // a form reset, an event fired on the select.
+    Object.defineProperty(sel, 'value', { configurable: true, get() { return valueDesc.get.call(this); }, set(v) { valueDesc.set.call(this, v); sync(); } });
+    Object.defineProperty(sel, 'selectedIndex', { configurable: true, get() { return indexDesc.get.call(this); }, set(v) { indexDesc.set.call(this, v); sync(); } });
+    new MutationObserver(sync).observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ['selected', 'disabled', 'label', 'value'] });
+    sel.addEventListener('change', sync);
+    const form = sel.form;
+    const onReset = () => {
+      if (sel.isConnected) setTimeout(sync, 0); else form.removeEventListener('reset', onReset); // a removed row lets go
+    };
+    if (form) form.addEventListener('reset', onReset);
+    trigger.addEventListener('focus', sync);
+    sel.ddSync = sync;
+
+    const api = { close, owns: (node) => wrap.contains(node) || labels.some((l) => l.contains(node)) };
+    sync();
+  };
+
+  const enhanceSelects = (scope = document) => $$('select', scope).forEach(enhanceSelect);
+
+  const initSelects = () => {
+    // A press anywhere else closes the open list without changing anything.
+    document.addEventListener('pointerdown', (e) => { if (ddOpen && !ddOpen.owns(e.target)) ddOpen.close(); }, true);
+    let width = innerWidth;
+    addEventListener('resize', () => { if (innerWidth !== width) { width = innerWidth; if (ddOpen) ddOpen.close(); } });
+    // The browser puts remembered form values back (reload, Back) after the buttons were made.
+    addEventListener('pageshow', () => $$('select.dd-native').forEach((s) => s.ddSync && s.ddSync()));
+    enhanceSelects();
   };
 
   // ---------- recipe form: ingredient rows and the combobox ----------
@@ -433,7 +702,8 @@
       rows.append(tpl.content.cloneNode(true));
       const row = rows.lastElementChild;
       enhance(row);
-      const f = $('.combo-input', row) || $('select', row);
+      enhanceSelects(row);
+      const f = $('.combo-input', row) || $('.dd-trigger', row) || $('select', row);
       if (f) f.focus();
     });
     rows.addEventListener('click', (e) => {
@@ -442,7 +712,7 @@
       const row = btn.closest('.ing-row');
       const next = row.nextElementSibling || row.previousElementSibling;
       row.remove();
-      const f = next ? ($('.combo-input', next) || $('select', next)) : $('#add');
+      const f = next ? ($('.combo-input', next) || $('.dd-trigger', next) || $('select', next)) : $('#add');
       if (f) f.focus();
     });
 
@@ -803,6 +1073,7 @@
     initStepper();
     initIngredientFilter();
     initRecipeForm();
+    initSelects();
     initFinder();
     initPhotos();
     initPrint();

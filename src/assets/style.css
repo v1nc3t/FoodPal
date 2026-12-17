@@ -56,6 +56,14 @@
   --r-sm: 6px;
   --r: 8px;
   --r-lg: 12px;
+
+  /* Every floating list (dropdown, ingredient combobox) and panel (filter, move, rename) shares these. */
+  --pop-bd: var(--line-strong);
+  --pop-r: var(--r-lg);
+  --pop-shadow: 0 12px 32px var(--shadow-c), 0 2px 6px var(--shadow-c);
+  --pop-max-h: 20rem;
+  --opt-h: 2.25rem;
+  --opt-active: var(--accent-soft);
   --side-w: 15.5rem;
   --row-h: 3.25rem;
   --fs-xs: .75rem;
@@ -70,7 +78,7 @@ html { font-size: 100%; -webkit-text-size-adjust: 100%; scrollbar-gutter: stable
 html[data-size="small"] { font-size: 87.5%; }
 html[data-size="large"] { font-size: 112.5%; }
 html[data-size="xl"] { font-size: 125%; }
-html[data-density="compact"] { --row-h: 2.5rem; }
+html[data-density="compact"] { --row-h: 2.5rem; --opt-h: 2rem; }
 
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 [hidden] { display: none !important; }
@@ -104,10 +112,6 @@ p { margin: 0 0 1rem; }
 .app { min-height: 100vh; min-height: 100dvh; }
 .main-col { display: flex; flex-direction: column; min-width: 0; min-height: 100vh; min-height: 100dvh; }
 .content { flex: 1; width: 100%; padding: 1.5rem 1.75rem 2.5rem; outline: none; }
-.content.wide { max-width: 90rem; }
-.content.form { max-width: 48rem; }
-.content.doc-width { max-width: 72rem; }
-.content.settings-width { max-width: 60rem; }
 
 .sidebar {
   display: flex; flex-direction: column; width: var(--side-w); background: var(--side-bg); color: var(--side-text);
@@ -206,8 +210,8 @@ details[open] > summary.btn { background: var(--hover); }
 details.menu { position: relative; }
 .menu-panel {
   position: absolute; z-index: 40; top: calc(100% + .375rem); right: 0; width: max-content; min-width: 15rem; max-width: min(26rem, calc(100vw - 2rem));
-  padding: .875rem; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--raised);
-  box-shadow: 0 12px 32px var(--shadow-c), 0 2px 6px var(--shadow-c);
+  padding: .875rem; border: 1px solid var(--pop-bd); border-radius: var(--pop-r); background: var(--raised);
+  box-shadow: var(--pop-shadow);
 }
 details.menu.move-menu .menu-panel { right: auto; left: 0; }
 /* The folder actions sit at the right edge of the page head, so their panel hangs from that edge. */
@@ -254,6 +258,7 @@ a.seg-item[aria-current] .i, .seg-item input:checked + span .i { color: var(--ac
   background: var(--field); color: var(--text); font: inherit; font-size: var(--fs-base);
 }
 :where(input, textarea, select):focus { border-color: var(--focus); }
+:where(input, textarea, select):focus-visible { border-radius: var(--r); }
 ::placeholder { color: var(--muted); opacity: 1; }
 textarea { height: auto; min-height: 9rem; padding: .625rem .75rem; line-height: 1.6; resize: vertical; }
 input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
@@ -269,6 +274,34 @@ input[type="checkbox"]:checked::after { content: ""; width: .625rem; height: .31
 .select > select { appearance: none; padding-right: 2.25rem; cursor: pointer; text-overflow: ellipsis; }
 .select > .i { position: absolute; top: 50%; right: .75rem; width: 1rem; height: 1rem; color: var(--muted); transform: translateY(-50%); pointer-events: none; }
 option { background: var(--raised); color: var(--text); }
+
+/* With script every select becomes a button + listbox (see initSelects in app.js). The real select stays in the
+   page, hidden, and is the thing that is submitted. */
+.select > select.dd-native { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; border: 0; opacity: 0; clip: rect(0 0 0 0); pointer-events: none; }
+.dd-trigger {
+  display: flex; align-items: center; width: 100%; height: 2.5rem; padding: 0 2.25rem 0 .75rem; border: 1px solid var(--border); border-radius: var(--r);
+  background: var(--field); color: var(--text); font: inherit; font-size: var(--fs-base); text-align: left; cursor: pointer;
+}
+.dd-trigger:focus, .select.open > .dd-trigger { border-color: var(--focus); }
+.dd-trigger:disabled { opacity: .55; cursor: not-allowed; }
+.dd-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.select.open > .i { transform: translateY(-50%) rotate(180deg); }
+.dd-list {
+  position: absolute; z-index: 45; top: calc(100% + 4px); left: 0; width: max(100%, 10rem); max-width: calc(100vw - 1rem); max-height: var(--pop-max-h);
+  margin: 0; padding: .25rem; overflow-y: auto; overscroll-behavior: contain; list-style: none;
+  border: 1px solid var(--pop-bd); border-radius: var(--pop-r); background: var(--raised); box-shadow: var(--pop-shadow);
+}
+.dd-list.up { top: auto; bottom: calc(100% + 4px); }
+.dd-list ul { margin: 0; padding: 0; list-style: none; }
+.dd-opt { display: flex; align-items: center; gap: .625rem; min-height: var(--opt-h); padding: .25rem .625rem; border-radius: var(--r); cursor: pointer; }
+.dd-opt.active { background: var(--opt-active); }
+.dd-opt[aria-selected="true"] { color: var(--accent-text); font-weight: 600; }
+.dd-opt[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
+.dd-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-opt .i { width: 1rem; height: 1rem; visibility: hidden; }
+.dd-opt[aria-selected="true"] .i { visibility: visible; }
+.dd-group { padding: .5rem .625rem .25rem; color: var(--muted); font-size: var(--fs-xs); font-weight: 600; letter-spacing: .02em; }
+.dd-list > * + .dd-grp, .dd-list > .dd-grp + * { margin-top: .25rem; padding-top: .25rem; border-top: 1px solid var(--line); }
 .field { display: flex; flex-direction: column; gap: .375rem; min-width: 0; }
 .field > label { font-size: var(--fs-sm); font-weight: 600; }
 .hint { color: var(--muted); font-size: var(--fs-sm); font-weight: 400; }
@@ -287,6 +320,16 @@ textarea.short { min-height: 5.5rem; }
 .card-head h2 .i { color: var(--accent-text); }
 .page-title { margin: 0 0 1.25rem; font-size: 1.5rem; }
 .form-actions { display: flex; flex-wrap: wrap; gap: .5rem; padding-top: .25rem; }
+
+/* Forms: one column, and two side by side once the page is wide (see the container query below).
+   .fg-a and .fg-b are the two columns; the recipe form's photo card (outside its <form>) takes part in the same grid. */
+.form-grid { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: 1.25rem; }
+.form-grid > form { display: contents; }
+.fg-a, .fg-b { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
+.fg-a { margin-bottom: 1rem; }
+.form-grid .form-actions { margin-top: 1rem; }
+.form-grid > .photo-card { margin-bottom: 1rem; }
+.field.measure input { max-width: 36rem; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: 1rem; }
 .notice { display: flex; align-items: flex-start; gap: .625rem; margin: 0 0 1rem; padding: .75rem .875rem; border: 1px solid var(--line-strong); border-radius: var(--r); background: var(--sunken); }
 .notice .i { margin-top: .1875rem; color: var(--muted); }
@@ -391,6 +434,12 @@ a.row:focus-visible { outline-offset: -2px; border-radius: 0; }
 .hero-actions { position: absolute; right: .75rem; bottom: .75rem; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; max-width: calc(100% - 1.5rem); }
 .hero-actions .btn { --btn-bg: rgb(17 17 16 / .74); --btn-fg: #fff; --btn-bd: rgb(255 255 255 / .24); backdrop-filter: blur(6px); }
 .hero-actions .btn:hover { background: rgb(17 17 16 / .9); }
+.hero { container: hero / inline-size; }
+/* In a narrow photo the buttons keep their icons; the words stay for screen readers. */
+@container hero (max-width: 26rem) {
+  html.js .hero-actions .btn span { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  html.js .hero-actions .btn { width: 2.25rem; padding: 0; }
+}
 .doc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: 1.25rem 0 1.75rem; padding-bottom: 1.25rem; border-bottom: 1px solid var(--line); }
 .doc-actions .push { margin-left: auto; }
 .doc-grid { display: grid; grid-template-columns: minmax(0, 1fr) 21rem; gap: 2.5rem; align-items: start; }
@@ -405,6 +454,7 @@ a.row:focus-visible { outline-offset: -2px; border-radius: 0; }
 .steps li { display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: .5rem; padding: .625rem 0; border-top: 1px solid var(--line); counter-increment: step; line-height: 1.6; overflow-wrap: anywhere; }
 .steps li:first-child { border-top: 0; }
 .steps li::before { content: counter(step); color: var(--accent-text); font: 600 var(--fs-base)/1.7 var(--mono); }
+.steps li > span { max-width: 75ch; }
 .side-card { padding: 1.125rem; }
 .scale { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin: 0 0 1.25rem; }
 .scale > label { font-weight: 600; }
@@ -433,7 +483,8 @@ a.row:focus-visible { outline-offset: -2px; border-radius: 0; }
 .side-allergens p { margin: 0; font-size: var(--fs-sm); }
 
 /* ---------- recipe form ---------- */
-.ing-row { display: grid; grid-template-columns: minmax(0, 1.7fr) 5.5rem 5.75rem minmax(0, 1fr) auto; grid-template-areas: "combo qty unit note remove"; gap: .5rem; align-items: center; margin-bottom: .5rem; }
+.ing-card { container: ing / inline-size; }
+.ing-row { display: grid; grid-template-columns: minmax(0, 1.4fr) 5.5rem 6rem minmax(0, 1fr) auto; grid-template-areas: "combo qty unit note remove"; gap: .5rem; align-items: center; margin-bottom: .5rem; }
 .ing-row .combo { grid-area: combo; }
 .ing-row input[name="quantity"] { grid-area: qty; text-align: right; }
 .ing-row .unit-sel { grid-area: unit; }
@@ -444,12 +495,12 @@ a.row:focus-visible { outline-offset: -2px; border-radius: 0; }
 .combo-input { padding-right: 2.25rem; }
 .combo > .i { position: absolute; top: 50%; right: .75rem; width: 1rem; height: 1rem; color: var(--muted); transform: translateY(-50%); pointer-events: none; }
 .combo-list {
-  position: absolute; z-index: 20; top: calc(100% + 4px); left: 0; right: 0; max-height: 17rem; margin: 0; padding: .25rem; overflow-y: auto; list-style: none;
-  border: 1px solid var(--line-strong); border-radius: 10px; background: var(--raised); box-shadow: 0 12px 32px var(--shadow-c), 0 2px 6px var(--shadow-c);
+  position: absolute; z-index: 20; top: calc(100% + 4px); left: 0; right: 0; max-height: var(--pop-max-h); margin: 0; padding: .25rem; overflow-y: auto; list-style: none;
+  border: 1px solid var(--pop-bd); border-radius: var(--pop-r); background: var(--raised); box-shadow: var(--pop-shadow);
 }
 .combo-list.up { top: auto; bottom: calc(100% + 4px); }
-.combo-opt { display: flex; align-items: center; gap: .625rem; padding: .4375rem .625rem; border-radius: var(--r-sm); cursor: pointer; }
-.combo-opt[aria-selected="true"] { background: var(--accent-soft); }
+.combo-opt { display: flex; align-items: center; gap: .625rem; min-height: var(--opt-h); padding: .25rem .625rem; border-radius: var(--r); cursor: pointer; }
+.combo-opt[aria-selected="true"] { background: var(--opt-active); }
 .combo-opt .o-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .combo-opt .o-kcal { color: var(--muted); font: var(--fs-xs) var(--mono); white-space: nowrap; }
 .combo-opt .chips { gap: .1875rem; }
@@ -520,9 +571,14 @@ dialog.dlg::backdrop { background: rgb(12 8 4 / .55); backdrop-filter: blur(2px)
   html:not([data-motion="reduce"]) dialog.dlg[open]::backdrop { animation: fade .16s ease-out; }
   html:not([data-motion="reduce"]) .hit.skel { animation: shimmer 1.3s linear infinite; }
   html:not([data-motion="reduce"]) .finder-status.busy::before { animation: spin .7s linear infinite; }
+  html:not([data-motion="reduce"]) .dd-list:not([hidden]) { transform-origin: top; animation: dd-in .12s ease-out; }
+  html:not([data-motion="reduce"]) .dd-list.up:not([hidden]) { transform-origin: bottom; animation-name: dd-in-up; }
+  html:not([data-motion="reduce"]) .select > .i { transition: transform .15s; }
 }
 @keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.98); } }
 @keyframes fade { from { opacity: 0; } }
+@keyframes dd-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
+@keyframes dd-in-up { from { opacity: 0; transform: translateY(4px) scale(.98); } }
 @keyframes shimmer { to { background-position: -200% 0; } }
 @keyframes spin { to { transform: rotate(1turn); } }
 
@@ -538,6 +594,7 @@ html.js .photo-form .upload { display: none; }
 .dropzone > .i { width: 1.5rem; height: 1.5rem; color: var(--accent-text); }
 .dropzone .file-label::after { content: "or drop an image here"; display: block; margin-top: .125rem; color: var(--muted); font-weight: 400; }
 .dropzone:hover, .dropzone.drag { border-color: var(--accent-line); background: var(--accent-soft); }
+.photo-card { container: photo / inline-size; }
 .photo-row { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 1rem; align-items: stretch; }
 .photo-thumb { position: relative; display: grid; place-items: center; align-self: start; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r); background: var(--sunken); color: var(--muted); }
 .photo-thumb > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
@@ -547,6 +604,10 @@ html.js .photo-form .upload { display: none; }
 .photo-actions .dropzone { min-height: 4.75rem; padding: .75rem; }
 .photo-card > .hint { margin: .75rem 0 0; }
 .photo-card { margin-bottom: 1rem; }
+@container photo (max-width: 24rem) {
+  .photo-row { grid-template-columns: minmax(0, 1fr); }
+  .photo-thumb { aspect-ratio: 2 / 1; }
+}
 
 /* ---------- shopping list ---------- */
 .shop-add { display: flex; gap: .5rem; margin: 0 0 1.25rem; }
@@ -554,10 +615,10 @@ html.js .photo-form .upload { display: none; }
 .shop-group + .shop-group { margin-top: 1.5rem; }
 .group-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 1.875rem; margin-bottom: .5rem; }
 .group-head h2 { font-size: 1rem; }
-.shop-list { margin: 0; padding: 0; overflow: hidden; list-style: none; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); }
+.shop-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr)); margin: 0; padding: 0; overflow: hidden; list-style: none; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); }
 .shop-list:empty { display: none; }
-.shop-item { display: grid; grid-template-columns: auto 6rem minmax(0, 1fr) auto; align-items: center; gap: .75rem; min-height: var(--row-h); padding: .375rem .625rem .375rem .875rem; cursor: pointer; transition: background-color .1s; }
-.shop-item + .shop-item { border-top: 1px solid var(--line); }
+/* Wide pages show the items in several columns. Each cell draws its right and bottom line and sticks out 1px, which the list's overflow clips at the edge. */
+.shop-item { display: grid; grid-template-columns: auto 6rem minmax(0, 1fr) auto; align-items: center; gap: .75rem; min-height: var(--row-h); margin: 0 -1px -1px 0; padding: .375rem .625rem .375rem .875rem; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); cursor: pointer; transition: background-color .1s; }
 .shop-item:hover { background: var(--hover); }
 .shop-check, .shop-remove { margin: 0; }
 .chk { display: grid; place-items: center; width: 1.5rem; height: 1.5rem; padding: 0; border: 1.5px solid var(--border); border-radius: 6px; background: var(--field); color: transparent; cursor: pointer; transition: background-color .12s, border-color .12s; }
@@ -623,6 +684,38 @@ html:not(.js) .hero-actions .btn.danger:hover { background: var(--danger-soft); 
   .side-card { position: static; }
 }
 
+/* Wide pages use their width with more columns, not with longer lines. */
+@container (min-width: 56rem) {
+  .form-grid { grid-template-columns: var(--fg-cols, minmax(0, 1fr) minmax(0, 1fr)); align-items: start; }
+  .fg-a { grid-column: 1; grid-row: 1; margin-bottom: 0; }
+  .fg-b { grid-column: 2; grid-row: 1; }
+  .form-grid .form-actions { grid-column: 1 / -1; grid-row: 2; }
+  .form-grid.recipe-grid { --fg-cols: minmax(0, 5fr) minmax(0, 7fr); grid-template-rows: auto 1fr auto; }
+  .recipe-grid > .photo-card { grid-column: 1; grid-row: 1; }
+  .recipe-grid .fg-a { grid-row: 2; }
+  .recipe-grid .fg-b { grid-row: 1 / span 2; }
+  .recipe-grid .form-actions { grid-row: 3; }
+}
+/* The recipe page: the title block on top, then ingredients, steps and, in the right-hand column, the photo above the
+   nutrition card. (The photo is a flat banner above the title when the page is narrower.) */
+@container (min-width: 64rem) {
+  .doc { display: grid; grid-template-columns: minmax(0, 1fr) 21rem; grid-template-rows: auto auto 1fr; column-gap: 2.5rem; align-items: start; }
+  .doc-head { grid-column: 1 / -1; grid-row: 1; }
+  .doc > .hero { grid-column: 2; grid-row: 2; }
+  .doc-grid { display: contents; }
+  .doc-main { grid-column: 1; grid-row: 2 / span 2; }
+  .doc-side { grid-column: 2; grid-row: 3; }
+}
+@container (min-width: 84rem) {
+  .doc { grid-template-columns: minmax(16rem, 24rem) minmax(0, 1fr) 21rem; }
+  .doc > .hero { grid-column: 3; }
+  .doc-main { display: contents; }
+  .doc-main section + section { margin-top: 0; }
+  .doc-main > section:first-child { grid-column: 1; grid-row: 2 / span 2; }
+  .doc-main > section + section { grid-column: 2; grid-row: 2 / span 2; }
+  .doc-side { grid-column: 3; }
+}
+
 @container (max-width: 40rem) {
   .settings { grid-template-columns: minmax(0, 1fr); }
   .settings-nav { display: none; }
@@ -639,10 +732,16 @@ html:not(.js) .hero-actions .btn.danger:hover { background: var(--danger-soft); 
 }
 
 @container (max-width: 36rem) {
-  .ing-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; grid-template-areas: "combo combo combo" "qty unit remove" "note note note"; padding-bottom: .75rem; margin-bottom: .75rem; border-bottom: 1px solid var(--line); }
-  .photo-row { grid-template-columns: minmax(0, 1fr); }
   .finder-bar { flex-wrap: wrap; }
   .card { padding: 1rem; }
+}
+
+/* An ingredient row follows the width of its own card: one line, then two, then three. */
+@container ing (max-width: 42rem) {
+  .ing-row { grid-template-columns: minmax(0, 1fr) 5.5rem 6rem auto; grid-template-areas: "combo qty unit remove" "note note note note"; padding-bottom: .75rem; margin-bottom: .75rem; border-bottom: 1px solid var(--line); }
+}
+@container ing (max-width: 26rem) {
+  .ing-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; grid-template-areas: "combo combo combo" "qty unit remove" "note note note"; }
 }
 
 @container (max-width: 30rem) {
@@ -717,7 +816,8 @@ html:not(.js) .hero-actions .btn.danger:hover { background: var(--danger-soft); 
   .btn.sm { height: 2.25rem; }
   .btn.icon { width: 2.75rem; }
   .btn.icon.sm { width: 2.25rem; }
-  :where(input:not([type="checkbox"], [type="radio"], [type="hidden"]), select) { height: 2.75rem; }
+  :root { --opt-h: 2.75rem; }
+  :where(input:not([type="checkbox"], [type="radio"], [type="hidden"]), select, .dd-trigger) { height: 2.75rem; }
   .search input { height: 2.75rem; }
   .side-item { min-height: 2.75rem; }
 }
@@ -738,7 +838,7 @@ html[data-motion="reduce"] *, html[data-motion="reduce"] *::before, html[data-mo
   .sidebar, .mbar, .toolbar, .statusbar, .backdrop, .skip, .notice, dialog, .js-only, .doc-actions, .hero-actions, .photo-form,
   .photo-card, .scale, .ph-actions, .shop-add, .shop-foot, .shop-remove, .group-head .inline, #shop-done-group, .shop-none { display: none !important; }
   .app, .main-col { display: block; min-height: 0; }
-  .content, .content.wide, .content.form, .content.doc-width, .content.settings-width { max-width: none; padding: 0; }
+  .content { padding: 0; }
   .muted, .sub, .ing-note, .doc-meta, .total, .u, .stat dt { color: #333; }
   h1, h2, h3 { break-after: avoid; }
   .ing-list li, .steps li, .stat, .shop-item, .side-card { break-inside: avoid; }
@@ -771,9 +871,9 @@ html[data-motion="reduce"] *, html[data-motion="reduce"] *::before, html[data-mo
   /* shopping list: the boxes stay, to be ticked with a pen */
   .pagehead { margin-bottom: .4cm; }
   .ph-ico { display: none; }
-  .shop-list { border: 0; border-radius: 0; background: none; }
-  .shop-item { grid-template-columns: auto 3cm minmax(0, 1fr); padding: 4pt 0; }
-  .shop-item + .shop-item { border-color: #bbb; }
+  .shop-list { display: block; overflow: visible; border: 0; border-radius: 0; background: none; }
+  .shop-item { grid-template-columns: auto 3cm minmax(0, 1fr); margin: 0; padding: 4pt 0; border: 0; }
+  .shop-item + .shop-item { border-top: 1px solid #bbb; }
   .shop-item[data-checked="1"] .chk { background: none; color: #000; }
   .chk { width: 12pt; height: 12pt; border: 1.2pt solid #000; border-radius: 2pt; background: none; }
   .shop-qty { color: #000; }

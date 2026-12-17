@@ -342,7 +342,6 @@ struct Page {
     tools: Html,
     status: Option<Html>,
     new_href: String,
-    width: &'static str,
 }
 
 impl Page {
@@ -355,7 +354,6 @@ impl Page {
             tools: Html::default(),
             status: None,
             new_href: "/recipes/new".into(),
-            width: "wide",
         }
     }
 }
@@ -499,7 +497,7 @@ fn layout(sh: &Shell, p: Page, body: Html) -> Html {
                     (crumbs(&p.crumbs))
                     div.tools { (p.tools) }
                 }
-                main id="main" class={"content " (p.width)} tabindex="-1" { (body) }
+                main id="main" class="content" tabindex="-1" { (body) }
                 @if let Some(s) = &p.status { footer.statusbar { (s) } }
             }
         }
@@ -922,7 +920,6 @@ pub fn recipe_form(
         folder.map_or(Active::All, |fo| Active::Folder(fo.id)),
     );
     page.exact = false;
-    page.width = "form";
     page.crumbs.push(("Library".into(), Some("/".into())));
     if let Some(fo) = folder {
         page.crumbs
@@ -941,75 +938,81 @@ pub fn recipe_form(
             (notice("info", "There are no ingredients yet. Create an ingredient first, then add it to a recipe."))
             p { a.btn href="/ingredients/new" { (icon("plus")) span { "New ingredient" } } }
         }
-        @if let Some((id, version)) = photo { (photo_card(id, version)) }
-        form.stack.recipe-form method="post" action=(action) {
-            section.card {
-                div.field {
-                    label for="title" { "Title" }
-                    input id="title" name="title" required maxlength="200" value=(f.title);
-                }
-                div.field {
-                    label for="description" { "Description" span.hint { " optional" } }
-                    textarea.short id="description" name="description" rows="3" maxlength="500" placeholder="A line or two about the dish" { (f.description) }
-                }
-                div.grid-2 {
-                    div.field {
-                        label for="servings" { "Servings" }
-                        input.mono id="servings" name="servings" type="number" inputmode="numeric" min="1" step="1" required value=(f.servings);
-                    }
-                    div.field {
-                        label for="folder_id" { "Folder" }
-                        (select_wrap(html! {
-                            select id="folder_id" name="folder_id" {
-                                option value="" { "Unfiled" }
-                                @for fo in &sh.folders { option value=(fo.id) selected[f.folder_id == fo.id.to_string()] { (fo.name) } }
+        div.form-grid.recipe-grid {
+            @if let Some((id, version)) = photo { (photo_card(id, version)) }
+            form.recipe-form method="post" action=(action) {
+                div.fg-a {
+                    section.card {
+                        div.field {
+                            label for="title" { "Title" }
+                            input id="title" name="title" required maxlength="200" value=(f.title);
+                        }
+                        div.field {
+                            label for="description" { "Description" span.hint { " optional" } }
+                            textarea.short id="description" name="description" rows="3" maxlength="500" placeholder="A line or two about the dish" { (f.description) }
+                        }
+                        div.grid-2 {
+                            div.field {
+                                label for="servings" { "Servings" }
+                                input.mono id="servings" name="servings" type="number" inputmode="numeric" min="1" step="1" required value=(f.servings);
                             }
-                        }))
-                    }
-                }
-            }
-            section.card aria-labelledby="details-title" {
-                div.card-head {
-                    h2 id="details-title" { (icon("clock")) "Time and source" span.sub { "optional" } }
-                }
-                div.grid-2 {
-                    div.field {
-                        label for="prep_minutes" { "Prep time" }
-                        div.suffix-wrap {
-                            input.mono id="prep_minutes" name="prep_minutes" type="number" inputmode="numeric" min="0" max="1440" step="1" value=(f.prep_minutes);
-                            span.suffix aria-hidden="true" { "min" }
+                            div.field {
+                                label for="folder_id" { "Folder" }
+                                (select_wrap(html! {
+                                    select id="folder_id" name="folder_id" {
+                                        option value="" { "Unfiled" }
+                                        @for fo in &sh.folders { option value=(fo.id) selected[f.folder_id == fo.id.to_string()] { (fo.name) } }
+                                    }
+                                }))
+                            }
                         }
                     }
-                    div.field {
-                        label for="cook_minutes" { "Cook time" }
-                        div.suffix-wrap {
-                            input.mono id="cook_minutes" name="cook_minutes" type="number" inputmode="numeric" min="0" max="1440" step="1" value=(f.cook_minutes);
-                            span.suffix aria-hidden="true" { "min" }
+                    section.card aria-labelledby="details-title" {
+                        div.card-head {
+                            h2 id="details-title" { (icon("clock")) "Time and source" span.sub { "optional" } }
+                        }
+                        div.grid-2 {
+                            div.field {
+                                label for="prep_minutes" { "Prep time" }
+                                div.suffix-wrap {
+                                    input.mono id="prep_minutes" name="prep_minutes" type="number" inputmode="numeric" min="0" max="1440" step="1" value=(f.prep_minutes);
+                                    span.suffix aria-hidden="true" { "min" }
+                                }
+                            }
+                            div.field {
+                                label for="cook_minutes" { "Cook time" }
+                                div.suffix-wrap {
+                                    input.mono id="cook_minutes" name="cook_minutes" type="number" inputmode="numeric" min="0" max="1440" step="1" value=(f.cook_minutes);
+                                    span.suffix aria-hidden="true" { "min" }
+                                }
+                            }
+                        }
+                        div.field {
+                            label for="source_url" { "Source" }
+                            input id="source_url" name="source_url" type="url" maxlength="500" placeholder="https://example.com/recipe" autocomplete="off" value=(f.source_url);
+                            p.hint { "Where the recipe comes from. Only web addresses starting with http:// or https://." }
                         }
                     }
                 }
-                div.field {
-                    label for="source_url" { "Source" }
-                    input id="source_url" name="source_url" type="url" maxlength="500" placeholder="https://example.com/recipe" autocomplete="off" value=(f.source_url);
-                    p.hint { "Where the recipe comes from. Only web addresses starting with http:// or https://." }
+                div.fg-b {
+                    section.card.ing-card aria-labelledby="ing-title" {
+                        div.card-head {
+                            h2 id="ing-title" { (icon("carrot")) "Ingredients" }
+                        }
+                        div id="rows" { @for r in &f.rows { (ing_row(r, ings)) } }
+                        button.btn.ghost id="add" type="button" { (icon("plus")) span { "Add ingredient" } }
+                    }
+                    section.card {
+                        div.field {
+                            label for="steps" { "Steps" span.hint { " one per line" } }
+                            textarea id="steps" name="steps" rows="8" { (f.steps) }
+                        }
+                    }
                 }
-            }
-            section.card aria-labelledby="ing-title" {
-                div.card-head {
-                    h2 id="ing-title" { (icon("carrot")) "Ingredients" }
+                div.form-actions {
+                    button.btn.primary type="submit" { (icon("check")) span { "Save recipe" } }
+                    a.btn href=(cancel) { "Cancel" }
                 }
-                div id="rows" { @for r in &f.rows { (ing_row(r, ings)) } }
-                button.btn.ghost id="add" type="button" { (icon("plus")) span { "Add ingredient" } }
-            }
-            section.card {
-                div.field {
-                    label for="steps" { "Steps" span.hint { " one per line" } }
-                    textarea id="steps" name="steps" rows="8" { (f.steps) }
-                }
-            }
-            div.form-actions {
-                button.btn.primary type="submit" { (icon("check")) span { "Save recipe" } }
-                a.btn href=(cancel) { "Cancel" }
             }
         }
         template id="row-tpl" { (ing_row(&RowForm::default(), ings)) }
@@ -1055,7 +1058,7 @@ fn photo_upload(id: i64, from: &str, label: &str, class: &str, live: bool) -> Ht
     html! {
         form.photo-form method="post" action={"/recipes/" (id) "/photo"} enctype="multipart/form-data" data-live[live] {
             input type="hidden" name="from" value=(from);
-            label class={"file-btn " (class)} {
+            label class={"file-btn " (class)} title=(label) {
                 (icon("image-plus"))
                 span.file-label { (label) }
                 input type="file" name="photo" accept="image/jpeg,image/png,image/webp" required;
@@ -1070,7 +1073,7 @@ fn photo_remove(id: i64, from: &str, live: bool, hidden: bool) -> Html {
         form.inline.photo-remove method="post" action={"/recipes/" (id) "/photo/delete"} hidden[hidden] data-live[live]
             data-confirm="Remove this photo? The rest of the recipe stays as it is." data-confirm-label="Remove photo" {
             input type="hidden" name="from" value=(from);
-            button.btn.danger type="submit" { (icon("trash")) span { "Remove photo" } }
+            button.btn.danger type="submit" title="Remove photo" { (icon("trash")) span { "Remove photo" } }
         }
     }
 }
@@ -1171,7 +1174,6 @@ pub fn recipe(
         folder.map_or(Active::All, |f| Active::Folder(f.id)),
     );
     page.exact = false;
-    page.width = "doc-width";
     page.crumbs.push(("Library".into(), Some("/".into())));
     if let Some(f) = folder {
         page.crumbs
@@ -1445,7 +1447,6 @@ pub fn ingredient_form(
     error: Option<&str>,
 ) -> Html {
     let mut page = ingredients_page();
-    page.width = "form";
     page.crumbs = vec![
         ("Ingredients".into(), Some("/ingredients".into())),
         (heading.into(), None),
@@ -1453,60 +1454,64 @@ pub fn ingredient_form(
     let body = html! {
         h1.page-title { (heading) }
         (alert(error))
-        form.stack method="post" action=(action) {
-            section.card {
-                div.field {
-                    label for="name" { "Name" }
-                    input id="name" name="name" required maxlength="200" autocomplete="off" value=(f.name);
-                }
-            }
-            section.card.finder aria-labelledby="finder-title" {
-                div.card-head {
-                    h2 id="finder-title" { (icon("search")) "Find nutrition data" }
-                }
-                p.muted.finder-help id="finder-help" {
-                    "Type a food name to search the Swedish Food Agency database (about 2,600 foods, works offline), or a barcode (8\u{2013}14 digits) to look it up on Open Food Facts."
-                }
-                div.finder-bar {
-                    label.search.big {
-                        span.sr { "Find nutrition data by name or barcode" }
-                        (icon("search"))
-                        input id="finder-q" type="text" role="combobox" autocomplete="off" aria-autocomplete="none" aria-expanded="false"
-                            aria-controls="finder-list" aria-describedby="finder-help" placeholder="Name or barcode" maxlength="100" value=(f.name);
+        form.form-grid method="post" action=(action) {
+            div.fg-a {
+                section.card {
+                    div.field {
+                        label for="name" { "Name" }
+                        input id="name" name="name" required maxlength="200" autocomplete="off" value=(f.name);
                     }
-                    button.btn id="finder-go" type="button" { "Search" }
                 }
-                p.finder-status.muted id="finder-status" aria-live="polite" {}
-                ul.hits id="finder-list" role="listbox" aria-label="Nutrition search results" hidden {}
-                p.filled id="finder-note" aria-live="polite" hidden {}
-            }
-            section.card aria-labelledby="nut-title" {
-                div.card-head {
-                    h2 id="nut-title" { "Nutrition " span.sub { "per 100 g" } }
-                }
-                div.grid-2 {
-                    (num_field("kcal", "Calories", "kcal", &f.kcal))
-                    (num_field("protein", "Protein", "g", &f.protein))
-                    (num_field("fat", "Fat", "g", &f.fat))
-                    (num_field("carbs", "Carbs", "g", &f.carbs))
-                }
-            }
-            section.card aria-labelledby="piece-title" {
-                div.card-head {
-                    h2 id="piece-title" { "Pieces" span.sub { "optional" } }
-                }
-                div.field {
-                    label for="grams_per_piece" { "Weight of one piece" }
-                    div.suffix-wrap.narrow {
-                        input.mono id="grams_per_piece" name="grams_per_piece" type="number" inputmode="decimal" min="0" max="10000" step="any" aria-describedby="piece-hint" value=(f.grams_per_piece);
-                        span.suffix aria-hidden="true" { "g" }
+                section.card.finder aria-labelledby="finder-title" {
+                    div.card-head {
+                        h2 id="finder-title" { (icon("search")) "Find nutrition data" }
                     }
-                    p.hint id="piece-hint" { "Used when a recipe counts this ingredient in pieces (pc), e.g. one egg \u{2248} 50 g." }
+                    p.muted.finder-help id="finder-help" {
+                        "Type a food name to search the Swedish Food Agency database (about 2,600 foods, works offline), or a barcode (8\u{2013}14 digits) to look it up on Open Food Facts."
+                    }
+                    div.finder-bar {
+                        label.search.big {
+                            span.sr { "Find nutrition data by name or barcode" }
+                            (icon("search"))
+                            input id="finder-q" type="text" role="combobox" autocomplete="off" aria-autocomplete="none" aria-expanded="false"
+                                aria-controls="finder-list" aria-describedby="finder-help" placeholder="Name or barcode" maxlength="100" value=(f.name);
+                        }
+                        button.btn id="finder-go" type="button" { "Search" }
+                    }
+                    p.finder-status.muted id="finder-status" aria-live="polite" {}
+                    ul.hits id="finder-list" role="listbox" aria-label="Nutrition search results" hidden {}
+                    p.filled id="finder-note" aria-live="polite" hidden {}
                 }
             }
-            section.card aria-labelledby="all-title" {
-                div.card-head { h2 id="all-title" { "Allergens" } }
-                (allergen_toggles("allergens", &f.allergens))
+            div.fg-b {
+                section.card aria-labelledby="nut-title" {
+                    div.card-head {
+                        h2 id="nut-title" { "Nutrition " span.sub { "per 100 g" } }
+                    }
+                    div.grid-2 {
+                        (num_field("kcal", "Calories", "kcal", &f.kcal))
+                        (num_field("protein", "Protein", "g", &f.protein))
+                        (num_field("fat", "Fat", "g", &f.fat))
+                        (num_field("carbs", "Carbs", "g", &f.carbs))
+                    }
+                }
+                section.card aria-labelledby="piece-title" {
+                    div.card-head {
+                        h2 id="piece-title" { "Pieces" span.sub { "optional" } }
+                    }
+                    div.field {
+                        label for="grams_per_piece" { "Weight of one piece" }
+                        div.suffix-wrap.narrow {
+                            input.mono id="grams_per_piece" name="grams_per_piece" type="number" inputmode="decimal" min="0" max="10000" step="any" aria-describedby="piece-hint" value=(f.grams_per_piece);
+                            span.suffix aria-hidden="true" { "g" }
+                        }
+                        p.hint id="piece-hint" { "Used when a recipe counts this ingredient in pieces (pc), e.g. one egg \u{2248} 50 g." }
+                    }
+                }
+                section.card aria-labelledby="all-title" {
+                    div.card-head { h2 id="all-title" { "Allergens" } }
+                    (allergen_toggles("allergens", &f.allergens))
+                }
             }
             div.form-actions {
                 button.btn.primary type="submit" { (icon("check")) span { "Save ingredient" } }
@@ -1530,14 +1535,13 @@ pub fn folder_form(
 ) -> Html {
     let mut page = Page::new(heading, Active::All);
     page.exact = false;
-    page.width = "form";
     page.crumbs = vec![("Library".into(), Some("/".into())), (heading.into(), None)];
     let body = html! {
         h1.page-title { (heading) }
         (alert(error))
         form.stack method="post" action=(action) {
             section.card {
-                div.field {
+                div.field.measure {
                     label for="name" { "Folder name" }
                     input id="name" name="name" required maxlength="60" autocomplete="off" value=(name);
                     p.hint { "Up to 60 characters. Names are not case sensitive, so \u{201c}Baking\u{201d} and \u{201c}baking\u{201d} are the same folder." }
@@ -1584,7 +1588,6 @@ fn shop_item(i: &ShopItem) -> Html {
 pub fn shopping_list(sh: &Shell, items: &[ShopItem], error: Option<&str>, draft: &str) -> Html {
     let (open, done): (Vec<&ShopItem>, Vec<&ShopItem>) = items.iter().partition(|i| !i.checked);
     let mut page = Page::new("Shopping list", Active::Shopping);
-    page.width = "form";
     page.crumbs.push(("Library".into(), Some("/".into())));
     page.crumbs.push(("Shopping list".into(), None));
     page.tools = html! { (plain_search()) (new_recipe_button("/recipes/new")) };
@@ -1679,7 +1682,6 @@ fn about_count(n: usize) -> String {
 pub fn settings(sh: &Shell) -> Html {
     let mut page = Page::new("Settings", Active::Settings);
     page.crumbs.push(("Settings".into(), None));
-    page.width = "settings-width";
     let pf = &sh.prefs;
     let body = html! {
         header.pagehead {

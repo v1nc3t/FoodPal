@@ -22,7 +22,7 @@ scale servings, and see calories and macros per serving. Rust, axum, SQLite, ser
 - The 14 EU allergens: tick them per ingredient (or fill them from a barcode lookup). Recipes show the union of their ingredients' allergens, and the recipe list can hide recipes containing selected allergens.
 - Settings page to choose the appearance: theme (system, light or dark), text size, row density, default recipe view and reduced motion.
   Appearance is stored in the database, so it applies to every browser that opens the app.
-- Works on phones (the sidebar becomes a drawer) and without JavaScript for everything except the helpers (live filter, nutrition lookup, ingredient picker). No JavaScript framework, no fonts or other external assets.
+- Works on phones (the sidebar becomes a drawer) and without JavaScript for everything except the helpers (live filter, nutrition lookup, ingredient picker, styled dropdown lists). No JavaScript framework, no fonts or other external assets.
 
 ## Install with Docker (recommended)
 
