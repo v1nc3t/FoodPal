@@ -1261,11 +1261,12 @@ pub fn recipe(
         " \u{b7} " (counted(r.steps.len() as i64, "step", "steps"))
     });
 
+    // (label, unit, per serving, whole recipe at `n` servings, colour key)
     let stats = [
-        ("Calories", "kcal", per.kcal.round(), "k"),
-        ("Protein", "g", per.protein, "p"),
-        ("Fat", "g", per.fat, "f"),
-        ("Carbs", "g", per.carbs, "c"),
+        ("Calories", "kcal", per.kcal.round(), whole.kcal.round(), "k"),
+        ("Protein", "g", per.protein, whole.protein, "p"),
+        ("Fat", "g", per.fat, whole.fat, "f"),
+        ("Carbs", "g", per.carbs, whole.carbs, "c"),
     ];
     let move_options = html! {
         option value="" selected[r.folder_id.is_none()] { "Unfiled" }
@@ -1379,7 +1380,7 @@ pub fn recipe(
                             }
                             button.btn.sm.update type="submit" { "Update" }
                         }
-                        h2.side-h { "Nutrition " span.sub { "per serving" } }
+                        h2.side-h { "Nutrition" }
                         @if let Some(sp) = split {
                             div.macro role="img" aria-label=(format!("Energy from protein {:.0}%, fat {:.0}%, carbs {:.0}%", sp[0], sp[1], sp[2])) {
                                 span.mp style=(format!("width:{:.2}%", sp[0])) {}
@@ -1387,17 +1388,24 @@ pub fn recipe(
                                 span.mc style=(format!("width:{:.2}%", sp[2])) {}
                             }
                         }
-                        dl.stats {
-                            @for (label, unit, value, key) in stats {
-                                div class={"stat s-" (key)} { dt { (label) } dd { span.mono { (one(value)) } " " span.unit { (unit) } } }
+                        table.nutri {
+                            caption.sr { "Nutrition per serving and for all " (n) " " (servings_label(n)) }
+                            thead {
+                                tr {
+                                    th scope="col" { span.sr { "Nutrient" } }
+                                    th scope="col" { "Per serving" }
+                                    th scope="col" { "Total" }
+                                }
                             }
-                        }
-                        p.total {
-                            "Total for " span.mono { (n) } " " (servings_label(n)) ": "
-                            span.mono { (fmt_qty(whole.kcal.round())) } " kcal, "
-                            span.mono { (one(whole.protein)) } " g protein, "
-                            span.mono { (one(whole.fat)) } " g fat, "
-                            span.mono { (one(whole.carbs)) } " g carbs"
+                            tbody {
+                                @for (label, unit, per_serving, total, key) in stats {
+                                    tr class={"s-" (key)} {
+                                        th scope="row" { (label) " " span.unit { (unit) } }
+                                        td.mono { (one(per_serving)) }
+                                        td.mono { (one(total)) }
+                                    }
+                                }
+                            }
                         }
                         @if !missing.is_empty() {
                             p.total.uncounted {
@@ -2233,6 +2241,56 @@ mod tests {
         let s = ingredients(&sh(), &[ing("Eggs"), plain], "", None).into_string();
         assert_eq!(s.matches("g each").count(), 1);
         assert!(s.contains("50 g each"));
+    }
+
+    /// The two number cells (per serving, total) of each nutrition row, in the order Calories, Protein, Fat, Carbs.
+    fn nutrition_cells(page: &str) -> Vec<[String; 2]> {
+        ["k", "p", "f", "c"]
+            .iter()
+            .map(|key| {
+                let row = page.split(&format!(r#"<tr class="s-{key}">"#)).nth(1).expect("row").split("</tr>").next().unwrap();
+                let cells: Vec<String> = row.split(r#"<td class="mono">"#).skip(1).map(|c| c.split("</td>").next().unwrap().to_string()).collect();
+                [cells[0].clone(), cells[1].clone()]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nutrition_table_has_per_serving_and_total_columns() {
+        let r = Recipe {
+            id: 1,
+            title: "Cake".into(),
+            servings: 2,
+            steps: Vec::new(),
+            favorite: false,
+            folder_id: None,
+            description: String::new(),
+            prep_minutes: None,
+            cook_minutes: None,
+            source_url: String::new(),
+            photo_version: None,
+        };
+        // 200 g at 50 kcal, 10 g protein, 1 g fat and 20 g carbs per 100 g, in a recipe for 2 servings.
+        let flour = Ingredient { kcal: 50.0, protein: 10.0, fat: 1.0, carbs: 20.0, ..ing("Flour") };
+        let item = Item { ingredient: flour, quantity: 200.0, unit: "g".into(), note: String::new() };
+        let page = |n| recipe(&sh(), &r, std::slice::from_ref(&item), n, &[], None).into_string();
+        let cells = |n| nutrition_cells(&page(n));
+        let table = |rows: [[&str; 2]; 4]| rows.map(|[a, b]| [a.to_string(), b.to_string()]).to_vec();
+
+        // As written: 2 servings, so the total is twice the per-serving value.
+        assert_eq!(cells(2), table([["50", "100"], ["10", "20"], ["1", "2"], ["20", "40"]]));
+        // The total follows ?servings=; a serving stays the same size.
+        assert_eq!(cells(5), table([["50", "250"], ["10", "50"], ["1", "5"], ["20", "100"]]));
+        assert_eq!(cells(1), table([["50", "50"], ["10", "10"], ["1", "1"], ["20", "20"]]));
+
+        let s = page(5);
+        assert!(s.contains(r#"<th scope="col">Per serving</th>"#) && s.contains(r#"<th scope="col">Total</th>"#));
+        for label in ["Calories", "Protein", "Fat", "Carbs"] {
+            assert!(s.contains(&format!(r#"<th scope="row">{label} "#)), "{label}");
+        }
+        assert!(s.contains("Nutrition per serving and for all 5 servings"), "the table has a text name");
+        assert!(!s.contains("Total for"), "the old sentence is gone");
+        assert!(s.contains(r#"class="macro""#), "the macro bar stays");
     }
 
     #[test]

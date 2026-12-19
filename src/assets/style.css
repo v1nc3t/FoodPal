@@ -461,22 +461,24 @@ a.row:focus-visible { outline-offset: -2px; border-radius: 0; }
 .scale { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin: 0 0 1.25rem; }
 .scale > label { font-weight: 600; }
 .card .side-h { display: block; margin: 0 0 .625rem; font-size: var(--fs-base); font-weight: 600; }
-.macro { display: flex; gap: 2px; height: .5rem; margin-bottom: .75rem; overflow: hidden; border-radius: 999px; }
+.macro { display: flex; gap: 2px; max-width: 26rem; height: .5rem; margin-bottom: .75rem; overflow: hidden; border-radius: 999px; }
 .macro > span { min-width: 3px; }
 .mp { background: var(--m-protein); }
 .mf { background: var(--m-fat); }
 .mc { background: var(--m-carbs); }
-.stats { margin: 0; }
-.stat { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding: .4375rem 0; border-top: 1px solid var(--line); }
-.stat dt { display: flex; align-items: center; gap: .5rem; color: var(--muted); }
-.stat dt::before { content: ""; width: .5rem; height: .5rem; border-radius: 2px; background: transparent; }
-.stat.s-k dt::before { background: var(--accent-text); border-radius: 50%; }
-.stat.s-p dt::before { background: var(--m-protein); }
-.stat.s-f dt::before { background: var(--m-fat); }
-.stat.s-c dt::before { background: var(--m-carbs); }
-.stat dd { margin: 0; font-size: 1rem; font-weight: 600; }
-.stat.s-k dd { font-size: 1.375rem; letter-spacing: -.01em; }
-.stat .unit { color: var(--muted); font-size: var(--fs-sm); font-weight: 400; }
+/* Per serving and total side by side; the units sit in the row header so the number columns stay narrow. */
+.nutri { width: 100%; max-width: 26rem; border-collapse: collapse; }
+.nutri th, .nutri td { padding: .4375rem 0 .4375rem .75rem; border-top: 1px solid var(--line); text-align: right; vertical-align: baseline; }
+.nutri thead th { padding-top: 0; padding-bottom: .375rem; border-top: 0; color: var(--muted); font-size: var(--fs-sm); font-weight: 500; line-height: 1.25; }
+.nutri tbody th { padding-left: 0; color: var(--muted); font-weight: 400; text-align: left; }
+.nutri tbody th::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-right: .5rem; border-radius: 2px; background: transparent; }
+.nutri .s-k th::before { background: var(--accent-text); border-radius: 50%; }
+.nutri .s-p th::before { background: var(--m-protein); }
+.nutri .s-f th::before { background: var(--m-fat); }
+.nutri .s-c th::before { background: var(--m-carbs); }
+.nutri td { font-size: 1rem; font-weight: 600; }
+.nutri .s-k td { font-size: 1.25rem; letter-spacing: -.01em; }
+.nutri .unit { color: var(--muted); font-size: var(--fs-sm); font-weight: 400; }
 .ing-note { color: var(--muted); font-weight: 400; }
 .total.uncounted a { color: var(--accent-text); }
 .doc-main h2 .sub { margin-left: .25rem; }
@@ -889,9 +891,9 @@ html[data-motion="reduce"] *, html[data-motion="reduce"] *::before, html[data-mo
   .photo-card, .scale, .ph-actions, .shop-add, .shop-foot, .shop-remove, .group-head .inline, #shop-done-group, .shop-none { display: none !important; }
   .app, .main-col { display: block; min-height: 0; }
   .content { padding: 0; }
-  .muted, .sub, .ing-note, .doc-meta, .total, .u, .stat dt { color: #333; }
+  .muted, .sub, .ing-note, .doc-meta, .total, .u, .nutri th, .nutri .unit { color: #333; }
   h1, h2, h3 { break-after: avoid; }
-  .ing-list li, .steps li, .stat, .shop-item, .side-card { break-inside: avoid; }
+  .ing-list li, .steps li, .nutri tr, .shop-item, .side-card { break-inside: avoid; }
 
   /* recipe */
   .doc-grid { display: block; }
@@ -901,7 +903,7 @@ html[data-motion="reduce"] *, html[data-motion="reduce"] *::before, html[data-mo
   .doc-head .fav { display: none; }
   .doc-desc { font-size: 11pt; }
   .doc-meta { margin: .25cm 0 .6cm; }
-  .doc-meta .mono, .stat dd { color: #000; }
+  .doc-meta .mono, .nutri td { color: #000; }
   .doc-main section + section { margin-top: .6cm; }
   .ing-list li { grid-template-columns: 3.2cm minmax(0, 1fr); padding: 3pt 0; border-color: #bbb; }
   .steps li { padding: 4pt 0; border-color: #bbb; }
@@ -911,11 +913,11 @@ html[data-motion="reduce"] *, html[data-motion="reduce"] *::before, html[data-mo
   .doc-side { margin-top: .6cm; }
   .card.side-card { padding: .25cm .45cm; border: 1px solid #888; border-radius: 4pt; background: none; position: static; }
   .macro { display: none; }
-  .stat { padding: 2pt 0; border-color: #bbb; }
-  .stat.s-k dd { font-size: 14pt; }
+  .nutri th, .nutri td { padding-top: 2pt; padding-bottom: 2pt; border-color: #bbb; }
+  .nutri .s-k td { font-size: 14pt; }
   .total { margin-top: .2cm; padding-top: .2cm; }
   .side-allergens { margin-top: .25cm; padding-top: .25cm; }
-  .stat dt::before { display: none; }
+  .nutri tbody th::before { display: none; }
   .total { border-color: #bbb; }
   .side-allergens { border-color: #bbb; }
   .chip { border-color: #000; background: none; color: #000; }
