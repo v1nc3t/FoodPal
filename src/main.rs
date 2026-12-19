@@ -17,6 +17,7 @@ use db::{Ingredient, Line, RecipeInput, Scope};
 use maud::Html;
 use rusqlite::Connection;
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use views::{Card, Flash, IngredientForm, ListQuery, RecipeForm, RowForm, Shell};
@@ -209,12 +210,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(run())
 }
 
-/// An environment variable, or `default` if it is unset or empty (`FOODPAL_DB=` in a `.env` file means "not set").
+/// An environment variable, or None if it is unset or empty (`FOODPAL_DB=` in a `.env` file means "not set").
+fn env_opt(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| default.into())
+    env_opt(name).unwrap_or_else(|| default.into())
+}
+
+/// The database file: `FOODPAL_DB` if set, otherwise one fixed file per user, so that starting FoodPal from another
+/// folder never opens a new, empty database: `$XDG_DATA_HOME/foodpal/foodpal.db` (if that is an absolute path) or
+/// `<home>/.local/share/foodpal/foodpal.db`. Without a home directory it is `foodpal.db` in `cwd`.
+fn db_path(foodpal_db: Option<&str>, xdg_data_home: Option<&str>, home: Option<&std::path::Path>, cwd: &std::path::Path) -> PathBuf {
+    if let Some(path) = foodpal_db {
+        return path.into();
+    }
+    let data_home = xdg_data_home
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| h.join(".local/share")));
+    data_home.map_or_else(|| cwd.join("foodpal.db"), |d| d.join("foodpal").join("foodpal.db"))
+}
+
+/// Prepares the default database: creates its folder and, if it does not exist yet, copies the `foodpal.db` from `cwd`
+/// (where older versions kept it) to `path`. The copy is made under a temporary name and renamed, so a failure never
+/// leaves a half-copied database behind, and the old file is only read. Returns the old file if it was copied.
+fn prepare_default_db(path: &std::path::Path, cwd: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| std::io::Error::other(format!("could not create {}: {e}", dir.display())))?;
+    }
+    let old = cwd.join("foodpal.db");
+    if path.exists() || !old.is_file() {
+        return Ok(None);
+    }
+    let tmp = path.with_extension("db.copying");
+    let _ = std::fs::remove_file(&tmp); // left behind by an earlier attempt that was killed
+    db::copy_database(&old, &tmp)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            std::io::Error::other(format!("could not copy {} to {}: {e}", old.display(), path.display()))
+        })?;
+    Ok(Some(old))
 }
 
 /// One `.env` line as (key, value): None for blank lines, `#` comments and lines without `=`.
@@ -249,7 +287,14 @@ fn load_dotenv() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let path = env_or("FOODPAL_DB", "foodpal.db");
+    let explicit = env_opt("FOODPAL_DB");
+    let cwd = std::env::current_dir()?;
+    let path = db_path(explicit.as_deref(), env_opt("XDG_DATA_HOME").as_deref(), std::env::home_dir().as_deref(), &cwd);
+    if explicit.is_none()
+        && let Some(old) = prepare_default_db(&path, &cwd).map_err(|e| e.to_string())?
+    {
+        println!("Copied {} to {}. The old file is no longer used.", old.display(), path.display());
+    }
     let addr = env_or("FOODPAL_ADDR", "0.0.0.0:8080");
     let password = Some(env_or("FOODPAL_PASSWORD", "")).filter(|p| !p.is_empty());
     let state = AppState {
@@ -258,7 +303,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         auth: Arc::new(auth::Auth::new(password)),
     };
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("FoodPal listening on http://{addr} (database: {path})");
+    println!("FoodPal listening on http://{addr} (database: {})", cwd.join(&path).display());
     if state.auth.enabled() {
         println!("Password protection is on (FOODPAL_PASSWORD).");
     }
@@ -1472,6 +1517,101 @@ async fn barcode(State(s): State<AppState>, Path(code): Path<String>) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new empty folder under the system temp folder, removed on drop. Tests never use the real home or working folder.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!("foodpal-test-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ingredient_names(path: &std::path::Path) -> Vec<String> {
+        let c = Connection::open(path).unwrap();
+        let mut stmt = c.prepare("SELECT name FROM ingredient ORDER BY name").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn database_path_decision() {
+        use std::path::Path;
+        let (home, cwd) = (Path::new("/home/ann"), Path::new("/srv/work"));
+        let path = |db, xdg, home| db_path(db, xdg, home, cwd);
+        // FOODPAL_DB is used exactly as given.
+        assert_eq!(path(Some("my.db"), Some("/xdg"), Some(home)), Path::new("my.db"));
+        assert_eq!(path(Some("/data/foodpal.db"), None, None), Path::new("/data/foodpal.db"));
+        // Otherwise one fixed file per user, whatever the working folder is.
+        assert_eq!(path(None, Some("/xdg"), Some(home)), Path::new("/xdg/foodpal/foodpal.db"));
+        assert_eq!(path(None, None, Some(home)), Path::new("/home/ann/.local/share/foodpal/foodpal.db"));
+        assert_eq!(db_path(None, None, Some(home), Path::new("/elsewhere")), path(None, None, Some(home)));
+        // A relative XDG_DATA_HOME is ignored, as the XDG specification says.
+        assert_eq!(path(None, Some("data"), Some(home)), Path::new("/home/ann/.local/share/foodpal/foodpal.db"));
+        assert_eq!(path(None, Some("/xdg"), None), Path::new("/xdg/foodpal/foodpal.db"));
+        // No home directory: the working folder, as before.
+        assert_eq!(path(None, None, None), Path::new("/srv/work/foodpal.db"));
+        assert_eq!(path(None, Some("data"), None), Path::new("/srv/work/foodpal.db"));
+    }
+
+    #[test]
+    fn old_database_is_copied_once_and_never_changed() {
+        let tmp = TempDir::new();
+        let cwd = tmp.0.join("work");
+        let target = tmp.0.join("share/foodpal/foodpal.db");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let old = cwd.join("foodpal.db");
+
+        // Nothing to copy: the folder is created, no database appears.
+        assert_eq!(prepare_default_db(&target, &cwd).unwrap(), None);
+        assert!(target.parent().unwrap().is_dir() && !target.exists());
+
+        {
+            let c = db::open(&old).unwrap();
+            c.execute("INSERT INTO ingredient (name) VALUES ('Flour')", []).unwrap();
+        }
+        let old_bytes = std::fs::read(&old).unwrap();
+
+        // Copied once, through a temporary name that is gone afterwards.
+        assert_eq!(prepare_default_db(&target, &cwd).unwrap(), Some(old.clone()));
+        assert_eq!(ingredient_names(&target), ["Flour"]);
+        assert!(!target.with_extension("db.copying").exists());
+        assert_eq!(std::fs::read(&old).unwrap(), old_bytes, "the old file is not modified");
+
+        // The new file is the database from now on: it is never overwritten, even if the old file is still there.
+        db::open(&target).unwrap().execute("INSERT INTO ingredient (name) VALUES ('Sugar')", []).unwrap();
+        assert_eq!(prepare_default_db(&target, &cwd).unwrap(), None);
+        assert_eq!(ingredient_names(&target), ["Flour", "Sugar"]);
+        assert_eq!(std::fs::read(&old).unwrap(), old_bytes);
+
+        // Without a home directory the default file is the old file itself: nothing to copy.
+        assert_eq!(prepare_default_db(&old, &cwd).unwrap(), None);
+        assert_eq!(std::fs::read(&old).unwrap(), old_bytes);
+    }
+
+    #[test]
+    fn failed_copy_leaves_no_database_behind() {
+        let tmp = TempDir::new();
+        let cwd = tmp.0.join("work");
+        let target = tmp.0.join("share/foodpal.db");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let old = cwd.join("foodpal.db");
+        std::fs::write(&old, b"this is not an SQLite database, just text, long enough to look like a file").unwrap();
+
+        let err = prepare_default_db(&target, &cwd).unwrap_err().to_string();
+        assert!(err.contains("could not copy"), "{err}");
+        assert!(!target.exists() && !target.with_extension("db.copying").exists(), "no half-copied database");
+        assert_eq!(std::fs::read(&old).unwrap(), b"this is not an SQLite database, just text, long enough to look like a file");
+    }
 
     fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
         v.iter()

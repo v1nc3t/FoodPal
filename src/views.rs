@@ -1801,7 +1801,7 @@ pub fn settings(sh: &Shell) -> Html {
                         h3 { "Restore a backup" }
                         ol {
                             li { "Stop FoodPal." }
-                            li { "Replace the database file with the backup. It is the file named by " code { "FOODPAL_DB" } " (" code { "foodpal.db" } " by default). With Docker it is " code { "/data/foodpal.db" } " in the " code { "foodpal-data" } " volume." }
+                            li { "Replace the database file with the backup. It is the file named by " code { "FOODPAL_DB" } ", by default " code { "~/.local/share/foodpal/foodpal.db" } " (under " code { "XDG_DATA_HOME" } " if that is set). The line FoodPal prints when it starts shows the full path. With Docker it is " code { "data/foodpal.db" } " next to " code { "docker-compose.yml" } "." }
                             li { "Start FoodPal again." }
                         }
                     }

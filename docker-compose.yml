@@ -2,17 +2,15 @@ services:
   foodpal:
     build: .
     init: true
-    ports: ["8080:8080"]
-    volumes: ["foodpal-data:/data"]
+    # The host port can be changed with FOODPAL_PORT (in .env or the environment) if 8080 is taken.
+    ports: ["${FOODPAL_PORT:-8080}:8080"]
+    # A folder next to this file, so `docker compose down -v` cannot delete the data (it only deletes named volumes).
+    volumes: ["./data:/data"]
     env_file:
       - path: .env
         required: false
-    # Pinned so a FOODPAL_DB / FOODPAL_ADDR line in .env cannot move the database out of the volume or off the published port.
+    # Pinned so a FOODPAL_DB / FOODPAL_ADDR line in .env cannot move the database out of ./data or change the port inside the container.
     environment:
       FOODPAL_DB: /data/foodpal.db
       FOODPAL_ADDR: 0.0.0.0:8080
     restart: unless-stopped
-volumes:
-  foodpal-data:
-    # Fixed name: otherwise Compose prefixes it with the directory name, and renaming the directory would start with an empty database.
-    name: foodpal-data

@@ -1,7 +1,7 @@
 //! SQLite schema, model structs and queries.
 
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The 14 EU allergens as (key, label); the single source of truth for storage, forms and display.
 pub const ALLERGENS: [(&str, &str); 14] = [
@@ -131,7 +131,7 @@ pub struct RecipeInput {
     pub items: Vec<Line>,
 }
 
-pub fn open(path: &str) -> Result<Connection> {
+pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     init(&c)?;
     Ok(c)
@@ -723,13 +723,21 @@ pub fn snapshot(c: &Connection) -> std::io::Result<Snapshot> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700); // the copy holds everything: only this user may look
     builder.create(&dir)?;
     let snap = Snapshot { path: dir.join("foodpal-backup.db"), dir };
-    let path = snap
-        .path
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("temp path is not UTF-8"))?;
-    c.execute("VACUUM INTO ?1", [path])
-        .map_err(std::io::Error::other)?;
+    vacuum_into(c, &snap.path)?;
     Ok(snap)
+}
+
+/// `VACUUM INTO` a file that does not exist yet.
+fn vacuum_into(c: &Connection, path: &Path) -> std::io::Result<()> {
+    let path = path.to_str().ok_or_else(|| std::io::Error::other("path is not UTF-8"))?;
+    c.execute("VACUUM INTO ?1", [path]).map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+/// Copies the database file `from` to the new file `to`. `from` is opened read-only and never changed.
+pub fn copy_database(from: &Path, to: &Path) -> std::io::Result<()> {
+    let c = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(std::io::Error::other)?;
+    vacuum_into(&c, to)
 }
 
 /// Today's date (UTC) as "YYYY-MM-DD", for the backup's file name.
