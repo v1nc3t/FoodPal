@@ -1,137 +1,166 @@
 # FoodPal
 
-A small self-hostable recipe app: keep ingredients with nutrition data, build recipes from them,
-scale servings, and see calories and macros per serving. Rust, axum, SQLite, server-rendered HTML.
+A small recipe app you host yourself. Keep your ingredients, build recipes from them, scale the servings,
+and see the calories, protein, fat and carbs of every recipe, per serving and in total.
+
+One Rust binary and one SQLite file. No account, no tracking, no JavaScript framework.
+
+![A recipe in FoodPal](docs/recipe.png)
+
+<details>
+<summary>More screenshots</summary>
+
+![The recipe editor](docs/editor.png)
+
+</details>
 
 ## Features
 
-- Ingredients with nutrition per 100 g, filled in by hand or from a food database (see [Nutrition data](#nutrition-data)); name lookups work offline.
-- Recipes with ingredient quantities in g, kg, ml, l, tsp, tbsp, cup or pieces, numbered step blocks (add, delete and drag to reorder, link ingredients to show their scaled amount), favorites and cloning.
-- A file-manager style library: a black sidebar with All recipes, Favorites, Unfiled and your own folders (one level, with counts), a breadcrumb toolbar, and recipes as a list or as tiles.
-  Create, rename and delete folders (deleting one moves its recipes to Unfiled), pick a folder in the recipe form, or use "Move to..." on a recipe. Search and the allergen filter work inside any folder.
-- Ingredient picker in the recipe form: type to search, arrow keys and Enter to choose, or create a missing ingredient from the same box.
-- Servings scaler: quantities and totals follow the number of servings; calories and macros are shown per serving.
-- Recipe details: a photo (JPEG, PNG or WebP up to 5 MB, shown on the recipe and as a thumbnail in the library), a short description, prep and cook time, a source link and a note per ingredient ("chopped").
-  Search finds recipes by title, description or ingredient name.
-- Weight per piece: give an ingredient a weight for one piece (an egg is about 50 g) and recipes that count it in pieces are included in the nutrition totals. Ingredients without one are listed as "not counted".
-- Shopping list: add a recipe's ingredients at the servings you are looking at, with amounts of the same ingredient added up (500 g and 1 kg make 1.5 kg), plus your own items.
-  Tick items off while you shop (no page reload with JavaScript), copy the list as text or print it.
-- Print: recipes and the shopping list have a print style: just the content, black on white, with the photo, ingredients at the current servings, steps, nutrition and allergens.
-- Backup: download the whole database as one file from Settings.
-- Optional password: set `FOODPAL_PASSWORD` to require a sign-in (see [Password](#password)).
-- The 14 EU allergens: tick them per ingredient (or fill them from a barcode lookup). Recipes show the union of their ingredients' allergens, and the recipe list can hide recipes containing selected allergens.
-- Settings page to choose the appearance: theme (system, light or dark), text size, row density, default recipe view and reduced motion.
-  Appearance is stored in the database, so it applies to every browser that opens the app.
-- Works on phones (the sidebar becomes a drawer) and without JavaScript for everything except the helpers (live filter, nutrition lookup, ingredient picker, styled dropdown lists). No JavaScript framework, no fonts or other external assets.
+**Recipes**
+- Step blocks you can add, delete and drag into order. Link an ingredient in a step and it shows the right amount for the servings on screen.
+- Change the servings and every quantity and total follows.
+- Photo, description, prep and cook time, source link, and a note per ingredient.
+- Folders, favorites, cloning, printing, and search by title, description or ingredient.
 
-## Install with Docker (recommended)
+**Nutrition and allergens**
+- Calories, protein, fat and carbs for each recipe, per serving and in total.
+- Look up foods by name in the French [Ciqual](https://ciqual.anses.fr/) table. It is built in and works offline.
+- Look up packaged products by barcode with [Open Food Facts](https://world.openfoodfacts.org/).
+- The 14 EU allergens per ingredient, summed up per recipe, with a filter to hide recipes.
 
-1. Get the code: `git clone <repo-url> && cd <dir>`
-2. Start it: `docker compose up -d --build`
-3. Open <http://localhost:8080>.
+**Everyday use**
+- Shopping list that adds up the same ingredient across recipes.
+- Light and dark theme, text size, density, and a layout for phones.
+- One-click backup and an optional password.
 
-Day to day:
+## Install
+
+### Docker (recommended)
+
+You need [Docker](https://docs.docker.com/get-docker/) with Compose.
 
 ```sh
-git pull && docker compose up -d --build     # update
-docker compose logs -f                       # logs
-docker compose stop                          # stop (docker compose down removes the container too)
-docker compose cp foodpal:/data/foodpal.db ./backup.db   # back up the database
+git clone https://github.com/v1nc3t/FoodPal.git
+cd FoodPal
+docker compose up -d --build
 ```
 
-Everything you create is stored in the Docker volume `foodpal-data`; it survives updates and `docker compose down`.
+Open <http://localhost:8080>. FoodPal starts again by itself after a crash or a reboot.
 
-Without Compose:
+**Port 8080 already taken?** Put another one in a file named `.env` next to `docker-compose.yml`, then run the last command again:
 
 ```sh
-docker build -t foodpal .
-docker run --init -d --name foodpal -p 8080:8080 -v foodpal-data:/data foodpal
+FOODPAL_PORT=8090
 ```
 
-## Run without Docker
+| To do this      | Run                                           |
+|-----------------|-----------------------------------------------|
+| Update          | `git pull && docker compose up -d --build`    |
+| See the logs    | `docker compose logs -f`                      |
+| Stop            | `docker compose down`                         |
 
-Install Rust with [rustup](https://rustup.rs/), then:
+### Without Docker
+
+Install Rust with [rustup](https://rustup.rs/) and a C compiler (`build-essential` on Debian and Ubuntu), then:
 
 ```sh
-cp .env.example .env     # optional
-cargo run --release      # http://localhost:8080
+git clone https://github.com/v1nc3t/FoodPal.git
+cd FoodPal
+cargo build --release
+./target/release/foodpal
 ```
 
-The database is the file `foodpal.db` in the current directory.
+Open <http://localhost:8080>. FoodPal runs until you close the terminal.
+
+## Where your data is
+
+Everything is in one file, and restarting or updating FoodPal does not touch it.
+
+| Install        | Database file                                              |
+|----------------|------------------------------------------------------------|
+| Docker         | `data/foodpal.db`, next to `docker-compose.yml`            |
+| Without Docker | `~/.local/share/foodpal/foodpal.db`, wherever you start it |
+
+FoodPal prints the full path when it starts.
+
+**Coming from an older version?**
+- Without Docker, the database used to be `foodpal.db` in the folder you started from. Start FoodPal once from that folder and it copies the file to the new place. The old file stays as it was.
+- With Docker, the data used to be in a volume named `foodpal-data`. Copy it over once, before you start the new version:
+
+  ```sh
+  docker compose down
+  docker run --rm -v foodpal-data:/from -v "$PWD/data":/to debian:bookworm-slim cp -an /from/. /to/
+  ```
+
+### Back up and restore
+
+**Back up:** Settings, then "Download backup". You get one file with everything in it: recipes, photos, ingredients, shopping list and settings. It is safe to do while you use the app.
+
+**Restore** replaces everything in FoodPal with the backup. With Docker:
+
+```sh
+docker compose stop
+docker compose cp ./foodpal-backup-2026-12-19.db foodpal:/data/foodpal.db
+docker compose start
+```
+
+Without Docker: stop FoodPal, replace the database file with your backup (keep the name `foodpal.db`), and start it again.
 
 ## Configuration
 
-Set these as environment variables or in `.env` (see `.env.example`). All are optional.
+All optional. Set them as environment variables or in a `.env` file (see [`.env.example`](.env.example)).
 
-| Variable       | Default        | Meaning                                                                     |
-|----------------|----------------|-----------------------------------------------------------------------------|
-| `FOODPAL_DB`   | `foodpal.db`   | Path of the SQLite database file (the Docker image uses `/data/foodpal.db`) |
-| `FOODPAL_ADDR` | `0.0.0.0:8080` | Address and port to listen on                                               |
-| `FOODPAL_PASSWORD` | _(unset)_  | Require this password to use the app; unset or empty means no login          |
+| Variable           | Default                             | Meaning                                                            |
+|--------------------|-------------------------------------|--------------------------------------------------------------------|
+| `FOODPAL_PASSWORD` | _(none)_                            | Ask for this password before showing anything                      |
+| `FOODPAL_PORT`     | `8080`                              | Docker only: the port on your machine                              |
+| `FOODPAL_ADDR`     | `0.0.0.0:8080`                      | Without Docker: the address and port to listen on                  |
+| `FOODPAL_DB`       | `~/.local/share/foodpal/foodpal.db` | Without Docker: the database file                                  |
 
-With Docker Compose, `FOODPAL_DB` and `FOODPAL_ADDR` are fixed by `docker-compose.yml`; change the published port there instead.
-Databases from earlier versions are upgraded automatically on start.
+### Before you open it to the internet
 
-## Password
+- Without `FOODPAL_PASSWORD`, anyone who can reach the app can read and change everything. Keep it on a network you trust, or set a long password.
+- Passwords travel in clear text over plain HTTP. Put an HTTPS reverse proxy such as Caddy, nginx or Traefik in front, and have it send `X-Forwarded-Proto: https`.
+- Restarting FoodPal signs everyone out. Your recipes are not affected.
 
-Without `FOODPAL_PASSWORD` there is no login: anyone who can open the app can change the settings and the data, so keep it on a trusted network.
+## About the numbers
 
-With `FOODPAL_PASSWORD` set, every page except the sign-in page asks for the password first (the API answers 401). A successful sign-in sets a cookie that lasts 30 days;
-"Sign out" appears at the bottom of the sidebar. A wrong password is slowed down by a second, which is all the protection against guessing there is, so choose a long one.
-Sessions are kept in memory: restarting FoodPal signs everyone out.
+- Foods by name come from the Ciqual 2025 table by ANSES, the French food safety agency. Foods with a missing value for calories, protein, fat or carbs are left out, and "traces" or "less than" values count as 0.
+- Spoons, cups and millilitres are converted as if everything weighed the same as water, so oil or flour measured that way is approximate. Use grams when it matters.
+- Ingredients counted in pieces need a "Weight of one piece". Without it they are left out of the totals, and the recipe says so.
+- **Allergens can be incomplete or wrong.** They are typed in by you or come from Open Food Facts. Always check the label.
 
-The password and the cookie travel in clear text over plain HTTP. If the app is reachable from outside your home network, put an HTTPS reverse proxy (Caddy, nginx, Traefik) in front of it;
-the cookie is then marked `Secure` when the proxy sends `X-Forwarded-Proto: https`.
+A barcode lookup is the only thing that contacts another server. It sends just the barcode to Open Food Facts.
 
-## Backup and restore
-
-Settings, Data, "Download backup" gives you `foodpal-backup-YYYY-MM-DD.db`: a consistent copy of everything (recipes, photos, ingredients, shopping list, settings) as one SQLite file. It is safe to take while the app is in use.
-To restore, stop FoodPal, replace the database file (`FOODPAL_DB`, `foodpal.db` by default) with the backup, and start it again.
-With Docker the file is `/data/foodpal.db` in the `foodpal-data` volume: `docker compose cp ./foodpal-backup-2026-12-17.db foodpal:/data/foodpal.db` while the container is stopped, or the other way round to back up from the command line.
-
-## Nutrition data
-
-The ingredient form has a single "Find nutrition data" box; values are always editable by hand and nothing is stored except what you save.
-
-- **A name** is searched live in the food composition database of the [Swedish Food Agency (Livsmedelsverket)](https://www.livsmedelsverket.se/en/about-us/open-data/food-composition-data/):
-  about 2,600 foods with English names, calories, protein, fat and carbs per 100 g. The data is licensed
-  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); the Swedish Food Agency must be stated as the source (FoodPal does so in Settings and below).
-  It is bundled in the app (`src/assets/foods.tsv`), so name lookups work offline and no data leaves your server. Picking a result fills the nutrition fields, not the name.
-- **A barcode** (8 to 14 digits, press Enter) fetches the product from [Open Food Facts](https://world.openfoodfacts.org/)
-  (data under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/)); this is the only lookup that goes online. It fills the nutrition fields and allergens, and the name if it is still empty.
-  The barcode itself is not stored.
-
-To refresh the bundled data (takes about 10 minutes, it is polite to the API and needs Python 3 and internet), then rebuild:
+## Development
 
 ```sh
-python3 tools/fetch_food_data.py
-cargo build --release     # or: docker compose up -d --build
+cargo test
+cargo clippy --all-targets -- -D warnings
+python3 tools/fetch_food_data.py     # refresh the Ciqual data, then rebuild
 ```
 
-Volume units are converted to grams assuming water density, so calories for oil, flour, etc. are approximate.
-Ingredients counted in pieces use the ingredient's "Weight of one piece"; without one they are left out of the totals and named under the nutrition figures.
+Built with [axum](https://github.com/tokio-rs/axum), [maud](https://maud.lambda.xyz/) and [rusqlite](https://github.com/rusqlite/rusqlite).
 
-## Allergens
-
-Allergen data is user-entered or comes from Open Food Facts and can be incomplete or wrong. Always check the product label.
-Barcode lookup ticks both the allergens Open Food Facts lists as contained and its "may contain traces" ones, so it errs on the safe side.
-
-## History
-
-The previous Java version lives on branch `cesp-tudelft-team45` / tag `cesp-tudelft-team45-final`.
+FoodPal began as a Java team project at TU Delft. That version is kept on the branch
+[`cesp-tudelft-team45`](https://github.com/v1nc3t/FoodPal/tree/cesp-tudelft-team45), under its own Apache-2.0 license.
 
 ## License
 
-Apache-2.0, see `LICENSE`.
+Copyright (C) 2026 v1nc3t
 
-### Third-party notices
+FoodPal is free software under the [GNU General Public License, version 3](LICENSE). You may use, change and share it.
+If you share it, changed or not, you must pass on the source code under the same license. It comes with no warranty.
 
-Food composition data: [Livsmedelsverket (Swedish Food Agency)](https://www.livsmedelsverket.se/en/about-us/open-data/food-composition-data/),
-Food Composition Database, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The bundled copy in `src/assets/foods.tsv` is a reduced extract
-(name, calories, protein, fat and carbs per 100 g) made with `tools/fetch_food_data.py`; its first line names the data version.
-Barcode data comes from [Open Food Facts](https://world.openfoodfacts.org/) under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/).
+### Third-party material
 
-The icons in the interface (`src/assets/sprite.svg`) are taken from [Lucide](https://lucide.dev/) and used under the ISC License:
+- **Food data:** Anses. 2025. Ciqual French food composition table. <https://ciqual.anses.fr/>. `src/assets/foods.tsv` is an extract with the name,
+  calories, protein, fat and carbs per 100 g; its first line has the release and retrieval dates. ANSES does not endorse FoodPal.
+- **Barcode data:** [Open Food Facts](https://world.openfoodfacts.org/), under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/).
+- **Icons:** [Lucide](https://lucide.dev/), under the ISC License:
+
+<details>
+<summary>ISC License text</summary>
 
 ```
 ISC License
@@ -151,3 +180,5 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
+
+</details>
