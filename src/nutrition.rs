@@ -1,4 +1,4 @@
-//! Units, scaling, nutrition totals, the bundled Livsmedelsverket food list and the Open Food Facts barcode lookup.
+//! Units, scaling, nutrition totals, the bundled Ciqual food list and the Open Food Facts barcode lookup.
 
 use crate::db::{Ingredient, Item, known_allergens};
 use serde::Serialize;
@@ -111,9 +111,9 @@ pub fn client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-// ---------- bundled food list (Livsmedelsverket) ----------
+// ---------- bundled food list (Ciqual) ----------
 
-/// One food of the bundled Swedish Food Agency list; nutrition per 100 g.
+/// One food of the bundled Ciqual list; nutrition per 100 g.
 struct Food {
     name: String,
     lower: String,
@@ -137,7 +137,7 @@ pub fn food_count() -> usize {
     FOODS.foods.len()
 }
 
-/// Version date ("YYYY-MM-DD") of the bundled Livsmedelsverket data.
+/// Version date ("YYYY-MM-DD") of the bundled Ciqual data.
 pub fn food_data_version() -> &'static str {
     &FOODS.version
 }
@@ -171,41 +171,61 @@ fn parse_foods(text: &str) -> FoodList {
 
 const MAX_HITS: usize = 8;
 
-/// Search the bundled food list by name, offline. Every word of the query must occur in the name (case-insensitive).
-/// Best first: the exact name, names starting with the query, names with every word at a word start, the rest;
+/// Search the bundled food list by name, offline. Every word of the query must occur in the name (case-insensitive);
+/// a plural word also matches its singular ("eggs" finds "Egg, raw").
+/// Best first: names whose head term (the text before the first "," or " (") is the query, names starting with it,
+/// names with every word at a word start, the rest. Within a rank names with the word "raw" or "average" come first,
 /// then shorter names, then alphabetical. At most 8 hits; a blank query finds nothing.
 pub fn search(q: &str) -> Vec<Hit> {
     search_in(&FOODS.foods, q)
 }
 
+/// A query word and its likely singulars, the best guess last: "tomatoes" -> tomatoes, tomatoe, tomato.
+fn forms(word: &str) -> Vec<String> {
+    let mut forms = vec![word.to_string()];
+    if let Some(stem) = word.strip_suffix('s').filter(|s| s.chars().count() >= 3 && !s.ends_with('s')) {
+        forms.push(stem.into()); // eggs, carrots
+        if let Some(y) = stem.strip_suffix("ie") {
+            forms.push(format!("{y}y")); // berries
+        } else if let Some(o) = stem.strip_suffix('e').filter(|o| ["o", "ch", "sh", "x"].iter().any(|e| o.ends_with(e))) {
+            forms.push(o.into()); // tomatoes, peaches
+        }
+    }
+    forms
+}
+
 fn search_in(foods: &[Food], q: &str) -> Vec<Hit> {
     let q = q.to_lowercase();
-    let words: Vec<&str> = q.split_whitespace().collect();
-    if words.is_empty() {
+    let forms: Vec<Vec<String>> = q.split_whitespace().map(forms).collect();
+    if forms.is_empty() {
         return Vec::new();
     }
-    let phrase = words.join(" ");
-    let mut found: Vec<(u8, &Food)> = foods
+    let typed = forms.iter().map(|f| f[0].as_str()).collect::<Vec<_>>().join(" ");
+    let singular = forms.iter().map(|f| f[f.len() - 1].as_str()).collect::<Vec<_>>().join(" ");
+    let phrases = [typed, singular];
+    let mut found: Vec<(u8, bool, bool, &Food)> = foods
         .iter()
-        .filter(|f| words.iter().all(|w| f.lower.contains(w)))
+        .filter(|f| forms.iter().all(|fs| fs.iter().any(|w| f.lower.contains(w.as_str()))))
         .map(|f| {
-            let rank = if f.lower == phrase {
+            let after = |p: &String| f.lower.strip_prefix(p.as_str());
+            let rank = if phrases.iter().filter_map(after).any(|rest| rest.is_empty() || rest.starts_with(',') || rest.starts_with(" (")) {
                 0
-            } else if f.lower.starts_with(&phrase) {
+            } else if phrases.iter().any(|p| after(p).is_some()) {
                 1
-            } else if words.iter().all(|w| at_word_start(&f.lower, w)) {
+            } else if forms.iter().all(|fs| fs.iter().any(|w| at_word_start(&f.lower, w))) {
                 2
             } else {
                 3
             };
-            (rank, f)
+            let plain = !(at_word_start(&f.lower, "raw") || at_word_start(&f.lower, "average"));
+            (rank, plain, f.lower.contains(" with "), f)
         })
         .collect();
-    found.sort_by_cached_key(|&(rank, f)| (rank, f.lower.chars().count(), f.lower.as_str()));
+    found.sort_by_cached_key(|&(rank, plain, with, f)| (rank, plain, with, f.lower.chars().count(), f.lower.as_str()));
     found
         .into_iter()
         .take(MAX_HITS)
-        .map(|(_, f)| Hit { name: f.name.clone(), kcal: f.kcal, protein: f.protein, fat: f.fat, carbs: f.carbs, ..Hit::default() })
+        .map(|(.., f)| Hit { name: f.name.clone(), kcal: f.kcal, protein: f.protein, fat: f.fat, carbs: f.carbs, ..Hit::default() })
         .collect()
 }
 
@@ -385,7 +405,7 @@ mod tests {
     #[test]
     fn food_list_parsing() {
         let list = parse_foods(&tsv(&[
-            "# Source: Livsmedelsverket. Data version 2026-06-29, fetched 2026-12-17.",
+            "# Source: Anses, Ciqual French food composition table 2025, https://ciqual.anses.fr/. Data version 2025-11-19, retrieved 2026-12-19.",
             "name\tkcal\tprotein\tfat\tcarbs",
             "Banana\t95\t1.2\t0.3\t20.9",
             "  Olive oil \t884\t0\t100\t0",
@@ -398,7 +418,7 @@ mod tests {
             "# another comment\tis ignored",
             "Water\t0\t0\t0\t0",
         ]));
-        assert_eq!(list.version, "2026-06-29");
+        assert_eq!(list.version, "2025-11-19");
         let names: Vec<_> = list.foods.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["Banana", "Olive oil", "Water"]);
         let banana = &list.foods[0];
@@ -448,6 +468,52 @@ mod tests {
     }
 
     #[test]
+    fn search_head_term_raw_and_plurals() {
+        let f = parse_foods(&tsv(&[
+            "Banana nectar\t54\t0\t0\t13",
+            "Banana, flesh without skin, dried\t365\t3\t1\t80",
+            "Banana, flesh without skin, raw\t88\t1\t0\t20",
+            "Wheat flour mix\t340\t10\t1\t70",
+            "Wheat flour, type 55 (for bread)\t350\t11\t1\t72",
+            "Egg white, raw\t48\t11\t0\t1",
+            "Egg, fried\t200\t14\t15\t0",
+            "Egg, raw\t140\t12\t10\t1",
+            "Eggplant, raw\t24\t1\t0\t4",
+            "Tomato, raw\t18\t1\t0\t3",
+            "Potato (average)\t90\t2\t0\t20",
+            "Carrot, raw\t30\t1\t0\t7",
+            "Goji berry, dried\t300\t14\t0\t60",
+            "Salt, with celery\t49\t0\t0\t8",
+            "Salt, white\t0\t0\t0\t0",
+            "Peach, raw\t40\t1\t0\t9",
+            "Sauce, tomato\t30\t1\t0\t5",
+            "Saucisson\t400\t25\t33\t1",
+        ]))
+        .foods;
+        // The query as the whole head term (before "," or " (") beats a name that only starts with it; raw/average first.
+        assert_eq!(names(&f, "banana"), ["Banana, flesh without skin, raw", "Banana, flesh without skin, dried", "Banana nectar"]);
+        assert_eq!(names(&f, "wheat flour"), ["Wheat flour, type 55 (for bread)", "Wheat flour mix"]);
+        assert_eq!(names(&f, "potato"), ["Potato (average)"]);
+        // Within a rank: raw or average, then names without " with ", then shorter.
+        assert_eq!(names(&f, "salt"), ["Salt, white", "Salt, with celery"]);
+        // A plural word also matches its singular, and ranks like it.
+        assert_eq!(names(&f, "eggs"), ["Egg, raw", "Egg, fried", "Eggplant, raw", "Egg white, raw"]);
+        assert_eq!(names(&f, "tomatoes")[0], "Tomato, raw");
+        assert_eq!(names(&f, "Potatoes"), ["Potato (average)"]);
+        assert_eq!(names(&f, "carrots"), ["Carrot, raw"]);
+        assert_eq!(names(&f, "berries"), ["Goji berry, dried"]);
+        assert_eq!(names(&f, "peaches"), ["Peach, raw"]);
+        // Only a plural ending is stripped: "sauce" is not "sauc" (saucisson), and a name that has the plural is found too.
+        assert_eq!(names(&f, "sauce"), ["Sauce, tomato"]);
+        assert_eq!(names(&f, "sauces"), ["Sauce, tomato"]);
+        assert_eq!(forms("eggs"), ["eggs", "egg"]);
+        assert_eq!(forms("tomatoes"), ["tomatoes", "tomatoe", "tomato"]);
+        assert_eq!(forms("berries"), ["berries", "berrie", "berry"]);
+        assert_eq!(forms("glass"), ["glass"]);
+        assert_eq!(forms("gas"), ["gas"]);
+    }
+
+    #[test]
     fn search_blank_cap_and_fields() {
         let f = fixture().foods;
         assert!(search_in(&f, "").is_empty());
@@ -469,7 +535,7 @@ mod tests {
         assert!(FOODS.foods.iter().all(|f| !f.name.is_empty() && f.kcal < 1000.0 && f.protein + f.fat + f.carbs < 150.0));
 
         let banana = search("banana");
-        assert_eq!(banana[0].name, "Banana");
+        assert_eq!(banana[0].name, "Banana, flesh without skin, raw");
         assert!(banana[0].kcal > 50.0 && banana[0].kcal < 150.0, "{:?}", banana[0]);
         let oil = search("olive oil");
         assert!(!oil.is_empty() && oil.iter().all(|h| h.name.to_lowercase().contains("olive") && h.name.to_lowercase().contains("oil")));

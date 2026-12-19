@@ -1,133 +1,132 @@
 #!/usr/bin/env python3
-"""Regenerate src/assets/foods.tsv from the Swedish Food Agency (Livsmedelsverket) food composition database.
+"""Regenerate src/assets/foods.tsv from the Ciqual French food composition table (Anses), English names.
 
 Usage: python3 tools/fetch_food_data.py   (then rebuild FoodPal)
 
-Data: Livsmedelsverket, Food Composition Database, CC BY 4.0 (the Swedish Food Agency must be stated as the source).
-https://www.livsmedelsverket.se/en/about-us/open-data/food-composition-data/
-Takes about 10 minutes: one request per food, at most ~5 requests per second.
+Data: Anses, Ciqual French food composition table 2025, https://ciqual.anses.fr/.
+It reads the public search endpoint that the Ciqual website itself uses: about 7 requests, one second apart.
+That endpoint does not say which edition it serves, so the constants below name the edition this script was
+checked against; if the food count differs, a newer edition may be out and the constants need updating.
 """
 import datetime
 import json
+import re
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-BASE = "https://dataportal.livsmedelsverket.se/livsmedel/api/v1/livsmedel"
-USER_AGENT = "FoodPal/0.1 (self-hosted recipe app)"
+URL = "https://ciqual.anses.fr/esearch/aliments/_search"
+USER_AGENT = "FoodPal (self-hosted recipe app)"
 OUT = Path(__file__).resolve().parent.parent / "src" / "assets" / "foods.tsv"
-REQUESTS_PER_SECOND = 5
+EDITION = "2025"
+RELEASE_DATE = "2025-11-19"
+EXPECTED_FOODS = 3484
+PAGE = 500
+PAUSE = 1.0  # seconds between requests
 RETRIES = 3
-TIMEOUT = 30
-MAX_FAILED = 0.01  # abort if more than 1% of the foods fail
+TIMEOUT = 60
 
-_lock = threading.Lock()
-_next_slot = 0.0
-
-
-def _throttle():
-    """Hand out request slots 1/REQUESTS_PER_SECOND apart, across all threads."""
-    global _next_slot
-    with _lock:
-        now = time.monotonic()
-        slot = max(now, _next_slot)
-        _next_slot = slot + 1.0 / REQUESTS_PER_SECOND
-    time.sleep(max(0.0, slot - now))
+# Constituent names (English) in the order of the TSV columns kcal, protein, fat, carbs; all per 100 g.
+CONSTITUENTS = [
+    "Energy, Regulation EU No 1169/2011 (kcal/100g)",
+    "Protein (g/100g)",
+    "Fat (g/100g)",
+    "Carbohydrate (g/100g)",
+]
+SOURCE_FIELDS = ["code", "nomEng", "nomFr", "groupeAfficheEng", "compos.constNomEng", "compos.compoTeneur"]
+NUMBER = re.compile(r"\d+(,\d+)?")
+BELOW = re.compile(r"<\s*\d+(,\d+)?")
 
 
-def get_json(url):
+def post(body):
     last = None
     for attempt in range(RETRIES + 1):
         if attempt:
             time.sleep(2 ** attempt)  # 2 s, 4 s, 8 s
-        _throttle()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+            req = urllib.request.Request(
+                URL,
+                data=json.dumps(body).encode(),
+                headers={"User-Agent": USER_AGENT, "Content-Type": "application/json", "Accept": "application/json"},
+            )
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
                 return json.load(r)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             last = e
-    raise RuntimeError(f"{url}: {last}")
+    raise RuntimeError(f"{URL}: {last}")
+
+
+def fetch_all():
+    """Every food as {code: _source}, and the number of foods the endpoint says it has."""
+    foods = {}
+    start, total = 0, None
+    while total is None or start < total:
+        if start:
+            time.sleep(PAUSE)
+        body = {"from": start, "size": PAGE, "query": {"match_all": {}}, "sort": ["_doc"], "_source": SOURCE_FIELDS}
+        hits = post(body)["hits"]
+        total = hits["total"]["value"] if isinstance(hits["total"], dict) else hits["total"]
+        if not hits["hits"]:
+            break
+        for hit in hits["hits"]:
+            foods[hit["_source"]["code"]] = hit["_source"]
+        start += PAGE
+        print(f"  {min(start, total)}/{total}", flush=True)
+    return foods, total
 
 
 def clean_name(s):
     return " ".join(str(s).replace("\t", " ").replace("\r", " ").replace("\n", " ").split())
 
 
-def nutrients(rows):
-    """kcal, protein, fat, carbs per 100 g from one /naringsvarden response (kcal is None if missing)."""
-    out = {"kcal": None, "protein": 0.0, "fat": 0.0, "carbs": 0.0}
-    keys = {"PROT": "protein", "FAT": "fat", "CHO": "carbs"}
-    for row in rows:
-        code, unit, value = row.get("euroFIRkod"), row.get("enhet"), row.get("varde")
-        if not isinstance(value, (int, float)):
-            continue
-        grams = row.get("viktGram")
-        if isinstance(grams, (int, float)) and grams > 0 and grams != 100:
-            value = value * 100.0 / grams
-        if code == "ENERC" and unit == "kcal":
-            out["kcal"] = value
-        elif code in keys:
-            out[keys[code]] = value
-    return out
+def value(raw, food, constituent):
+    """One composition value as TSV text, or None if unknown. Decimal comma; `traces` and `< x` are 0."""
+    v = (raw or "").strip()
+    if v in ("", "-"):
+        return None
+    if v == "traces" or BELOW.fullmatch(v):
+        return "0"
+    if NUMBER.fullmatch(v):
+        return v.replace(",", ".")  # keeps the published precision
+    sys.exit(f"error: food {food}: unexpected value {raw!r} for {constituent}")
+
+
+def rows(foods):
+    """TSV rows (name, kcal, protein, fat, carbs) sorted by name, and how many foods lack one of the four values."""
+    out, skipped = [], 0
+    for code, food in foods.items():
+        name = clean_name(food.get("nomEng") or "")
+        if not name:
+            sys.exit(f"error: food {code} has no English name")
+        by_name = {c["constNomEng"]: c.get("compoTeneur") for c in food.get("compos") or []}
+        values = [value(by_name.get(c), code, c) for c in CONSTITUENTS]
+        if None in values:
+            skipped += 1  # unknown is not zero
+        else:
+            out.append((name, *values))
+    out.sort(key=lambda r: (r[0].lower(), r[0]))
+    return out, skipped
 
 
 def main():
-    foods = get_json(f"{BASE}?offset=0&limit=3000&sprak=2")
-    listed = foods["livsmedel"]
-    total = foods.get("_meta", {}).get("totalRecords", len(listed))
-    if total != len(listed):
-        sys.exit(f"error: the list has {len(listed)} foods but the API says {total}; raise the limit")
-    print(f"{len(listed)} foods; fetching nutrients at ~{REQUESTS_PER_SECOND} requests/s ...", flush=True)
-
-    done = [0]
-    failed = []
-
-    def fetch(food):
-        number = food["nummer"]
-        try:
-            rows = get_json(f"{BASE}/{number}/naringsvarden?sprak=2")
-        except RuntimeError as e:
-            failed.append((number, str(e)))
-            rows = None
-        done[0] += 1
-        if done[0] % 200 == 0:
-            print(f"  {done[0]}/{len(listed)}", flush=True)
-        return food, rows
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(fetch, listed))
-
-    if len(failed) > MAX_FAILED * len(listed):
-        for number, err in failed[:10]:
-            print(f"  failed {number}: {err}", file=sys.stderr)
-        sys.exit(f"error: {len(failed)} of {len(listed)} foods failed (more than 1%); nothing written")
-
-    lines = []
-    for food, rows in results:
-        if rows is None:
-            continue
-        n = nutrients(rows)
-        name = clean_name(food.get("namn", ""))
-        if n["kcal"] is None or not name:
-            continue
-        lines.append((name, f"{int(n['kcal'] + 0.5)}", f"{n['protein']:.1f}", f"{n['fat']:.1f}", f"{n['carbs']:.1f}"))
-    lines.sort(key=lambda l: (l[0].lower(), l[0]))
-
-    version = max(f["version"] for f in listed if f.get("version"))[:10]
-    today = datetime.date.today().isoformat()
+    print(f"fetching Ciqual {EDITION} ({EXPECTED_FOODS} foods expected) ...", flush=True)
+    foods, total = fetch_all()
+    if len(foods) != total or len(foods) != EXPECTED_FOODS:
+        sys.exit(
+            f"error: got {len(foods)} foods, the endpoint says {total}, this script expects {EXPECTED_FOODS}. "
+            "A new Ciqual edition may be out: check it, then update EDITION, RELEASE_DATE and EXPECTED_FOODS. Nothing written."
+        )
+    table, skipped = rows(foods)
     header = (
-        "# Source: Livsmedelsverket (Swedish Food Agency), Food Composition Database, CC BY 4.0. "
-        f"Data version {version}, fetched {today}."
+        f"# Source: Anses, Ciqual French food composition table {EDITION}, https://ciqual.anses.fr/. "
+        f"Data version {RELEASE_DATE}, retrieved {datetime.date.today().isoformat()}."
     )
     tmp = OUT.with_suffix(".tsv.tmp")
-    tmp.write_text("\n".join([header, "name\tkcal\tprotein\tfat\tcarbs"] + ["\t".join(l) for l in lines]) + "\n", encoding="utf-8")
+    tmp.write_text("\n".join([header, "name\tkcal\tprotein\tfat\tcarbs"] + ["\t".join(r) for r in table]) + "\n", encoding="utf-8")
     tmp.replace(OUT)
-    print(f"wrote {len(lines)} foods to {OUT} (data version {version}); {len(failed)} failed, {len(listed) - len(failed) - len(lines)} without kcal skipped")
+    print(f"wrote {len(table)} foods to {OUT}; skipped {skipped} without all four values")
 
 
 if __name__ == "__main__":

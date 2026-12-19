@@ -1541,7 +1541,7 @@ pub fn ingredient_form(
                         h2 id="finder-title" { (icon("search")) "Find nutrition data" }
                     }
                     p.muted.finder-help id="finder-help" {
-                        "Type a food name to search the Swedish Food Agency database (about 2,600 foods, works offline), or a barcode (8\u{2013}14 digits) to look it up on Open Food Facts."
+                        "Type a food name to search the Ciqual database (about " (about_count(nutrition::food_count())) " foods, works offline), or a barcode (8\u{2013}14 digits) to look it up on Open Food Facts."
                     }
                     div.finder-bar {
                         label.search.big {
@@ -1813,10 +1813,9 @@ pub fn settings(sh: &Shell) -> Html {
                         div {
                             dt { "Food names" }
                             dd {
-                                a href=(FOOD_DATA_URL) rel="noopener" target="_blank" { "Livsmedelsverket" } " (Swedish Food Agency)"
+                                a href=(FOOD_DATA_URL) rel="noopener" target="_blank" { "Ciqual 2025, ANSES" } " (French food safety agency)"
                                 " \u{b7} " "about " (about_count(nutrition::food_count())) " foods, searched offline"
                                 " \u{b7} " "data version " span.mono { (nutrition::food_data_version()) }
-                                " \u{b7} " a href=(CC_BY_URL) rel="noopener" target="_blank" { "CC\u{a0}BY\u{a0}4.0" }
                             }
                         }
                         div {
@@ -1835,10 +1834,8 @@ pub fn settings(sh: &Shell) -> Html {
                         div {
                             dt { "Food data" }
                             dd {
-                                "Food composition data: "
-                                a href=(FOOD_DATA_URL) rel="noopener" target="_blank" { "Livsmedelsverket" }
-                                " (Swedish Food Agency), "
-                                a href=(CC_BY_URL) rel="noopener" target="_blank" { "CC\u{a0}BY\u{a0}4.0" }
+                                "Source: Anses, "
+                                a href=(FOOD_DATA_URL) rel="noopener" target="_blank" { "Ciqual French food composition table 2025" }
                                 ". Barcodes: "
                                 a href=(OFF_URL) rel="noopener" target="_blank" { "Open Food Facts" }
                                 ", "
@@ -1855,8 +1852,7 @@ pub fn settings(sh: &Shell) -> Html {
     layout(sh, page, body)
 }
 
-const FOOD_DATA_URL: &str = "https://www.livsmedelsverket.se/en/about-us/open-data/food-composition-data/";
-const CC_BY_URL: &str = "https://creativecommons.org/licenses/by/4.0/";
+const FOOD_DATA_URL: &str = "https://ciqual.anses.fr/";
 const OFF_URL: &str = "https://world.openfoodfacts.org/";
 const ODBL_URL: &str = "https://opendatacommons.org/licenses/odbl/1-0/";
 

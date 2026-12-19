@@ -1444,7 +1444,7 @@ async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Res {
 
 // ---------- lookups ----------
 
-/// Name search in the bundled Swedish Food Agency list: offline, instant, always 200 with a JSON array (empty for no match).
+/// Name search in the bundled Ciqual food list: offline, instant, always 200 with a JSON array (empty for no match).
 async fn lookup(Query(f): Query<Search>) -> Json<Vec<nutrition::Hit>> {
     Json(nutrition::search(&f.q))
 }

@@ -1010,7 +1010,7 @@
           const r = await fetch('/api/lookup?q=' + encodeURIComponent(term));
           if (mine !== token) return;
           if (!r.ok) throw new Error(String(r.status));
-          found = (await r.json()).map((h) => ({ ...h, source: 'Livsmedelsverket' }));
+          found = (await r.json()).map((h) => ({ ...h, source: 'Ciqual' }));
         }
         if (mine !== token) return;
         show(found);
