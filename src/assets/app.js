@@ -86,11 +86,37 @@
     form.addEventListener('submit', (e) => e.preventDefault());
   };
 
+  // Puts an open list below its field when there is room, above it when there is not; it scrolls instead of running off
+  // the screen or under a bar. An on-screen keyboard counts as the end of the screen.
+  const fitList = (list, at) => {
+    list.classList.remove('up');
+    list.style.maxHeight = '';
+    const edge = (sel, side, none) => { const e = $(sel), b = e && e.getBoundingClientRect(); return b && b.height ? b[side] : none; };
+    const vv = window.visualViewport, end = vv ? Math.min(innerHeight, vv.offsetTop + vv.height) : innerHeight;
+    const floor = Math.min(end, edge('.statusbar', 'top', end)) - 8;
+    const ceil = Math.max(0, edge('.toolbar', 'bottom', 0), edge('.mbar', 'bottom', 0)) + 8;
+    const below = floor - at.bottom - 4, above = at.top - ceil - 4;
+    const want = list.scrollHeight + 2;
+    const up = want > below && above > below;
+    list.classList.toggle('up', up);
+    const room = up ? above : below;
+    if (Math.min(want, list.offsetHeight) > room) list.style.maxHeight = Math.max(room, 96) + 'px';
+  };
+
+  // An open list fits again when the window, or the space an on-screen keyboard leaves, changes.
+  const refitLists = () => $$('.combo-list:not([hidden]), .dd-list:not([hidden])').forEach((l) => {
+    const field = l.parentElement;
+    if (field.contains(document.activeElement)) document.activeElement.scrollIntoView({ block: 'nearest' });
+    fitList(l, field.getBoundingClientRect());
+  });
+  addEventListener('resize', refitLists);
+  if (window.visualViewport) visualViewport.addEventListener('resize', refitLists);
+
   // ---------- mobile drawer ----------
   const initDrawer = () => {
     const sidebar = $('#sidebar'), btn = $('.menu-btn'), backdrop = $('.backdrop'), closeBtn = $('.drawer-close');
     if (!sidebar || !btn || !backdrop) return;
-    const mq = matchMedia('(max-width: 899px)');
+    const mq = matchMedia('(max-width: 56.24em)');
     const inertWhenOpen = [$('.main-col'), $('.mbar')];
     let isOpen = false;
 
@@ -190,7 +216,18 @@
     $$('details.menu.rename, details.menu.move-menu').forEach((d) => {
       d.addEventListener('toggle', () => { if (d.open) { const f = $('input, .dd-trigger', d) || $('select', d); if (f) { f.focus(); if (f.select) f.select(); } } });
     });
+    // A panel hangs from its button; near the edge of a narrow window it moves sideways to stay on the screen.
+    const keepInside = (d) => {
+      const panel = $('.menu-panel', d);
+      if (!d.open || !panel) return;
+      panel.style.translate = '';
+      const r = panel.getBoundingClientRect(), vw = root.clientWidth;
+      const dx = Math.min(0, vw - 8 - r.right) || Math.max(0, 8 - r.left);
+      if (dx) panel.style.translate = dx + 'px';
+    };
+    addEventListener('resize', () => menus().forEach(keepInside));
     $$('details.menu').forEach((d) => {
+      d.addEventListener('toggle', () => keepInside(d));
       d.addEventListener('focusout', (e) => { if (e.relatedTarget && !d.contains(e.relatedTarget)) d.open = false; });
     });
   };
@@ -356,20 +393,10 @@
       else if (bottom > list.scrollTop + list.clientHeight - 4) list.scrollTop = bottom - list.clientHeight + 4;
     };
 
-    // Below the button when there is room, above it when there is not; scrolls instead of running off the screen.
     const place = () => {
-      list.classList.remove('up');
-      list.style.maxHeight = list.style.left = '';
+      list.style.left = '';
       const t = trigger.getBoundingClientRect();
-      const bar = $('.statusbar'), head = $('.toolbar');
-      const floor = Math.min(innerHeight, bar ? bar.getBoundingClientRect().top : innerHeight) - 8;
-      const ceil = Math.max(0, head ? head.getBoundingClientRect().bottom : 0) + 8;
-      const below = floor - t.bottom - 4, above = t.top - ceil - 4;
-      const want = list.scrollHeight + 2;
-      const up = want > below && above > below;
-      list.classList.toggle('up', up);
-      const room = up ? above : below;
-      if (want > room) list.style.maxHeight = Math.max(room, 96) + 'px';
+      fitList(list, t);
       // Keep it inside the page sideways, whatever the width of the button.
       const vw = document.documentElement.clientWidth, w = list.offsetWidth;
       let dx = 0;
@@ -587,10 +614,7 @@
       const openList = () => {
         list.hidden = false;
         input.setAttribute('aria-expanded', 'true');
-        // Flip upward when there is no room below (the status bar sits at the bottom).
-        list.classList.remove('up');
-        const r = list.getBoundingClientRect(), w = wrap.getBoundingClientRect();
-        if (r.bottom > innerHeight - 36 && w.top > r.height + 70) list.classList.add('up');
+        fitList(list, wrap.getBoundingClientRect());
       };
       const highlight = (parent, name, q) => {
         const i = q ? name.toLowerCase().indexOf(q.toLowerCase()) : -1;

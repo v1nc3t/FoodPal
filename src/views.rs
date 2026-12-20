@@ -468,7 +468,9 @@ fn document(pf: &Appearance, title: &str, body: Html) -> Html {
         html lang="en" data-theme=(pf.theme) data-size=(pf.size) data-density=(pf.density) data-motion=(if pf.reduce_motion { "reduce" } else { "auto" }) {
             head {
                 meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
+                // resizes-content: the on-screen keyboard makes the page shorter instead of covering it (browsers that know it).
+                meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content";
+                meta name="theme-color" content="#111110"; // the black of the top bar
                 title { (title) " - FoodPal" }
                 link rel="icon" href=(FAVICON);
                 link rel="stylesheet" href="/assets/style.css";
