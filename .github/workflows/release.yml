@@ -1,0 +1,54 @@
+name: Release
+
+# Push a tag like v1.0.0 to publish a release. Its notes are the tag's message (git tag -a v1.0.0 -F notes.md).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # Ubuntu 22.04 (glibc 2.35), so the binaries also run on Debian 12 and other older systems.
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          name="foodpal-${GITHUB_REF_NAME}-${{ matrix.arch }}-linux"
+          mkdir "$name"
+          cp target/release/foodpal README.md LICENSE .env.example "$name"/
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.arch }}
+          path: foodpal-*.tar.gz*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      # actions/checkout leaves a lightweight copy of the tag; the notes need the annotated one.
+      - run: git fetch --force origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag --title "FoodPal $GITHUB_REF_NAME" dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

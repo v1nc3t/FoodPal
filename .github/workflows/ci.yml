@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  # Builds the image as users do and checks that it starts, runs as the unprivileged user and asks for setup.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t foodpal-ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name foodpal -p 8080:8080 foodpal-ci
+          for i in $(seq 30); do curl -fs -o /dev/null http://localhost:8080/setup && break; sleep 1; done
+          docker logs foodpal
+          docker logs foodpal 2>&1 | grep -q "setup code"
+          test "$(docker top foodpal -o uid | tail -n +2 | sort -u)" = 10001
+          test "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://localhost:8080/)" = "303 http://localhost:8080/setup"
