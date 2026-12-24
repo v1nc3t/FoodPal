@@ -62,7 +62,15 @@ FOODPAL_PORT=8090
 
 ### Without Docker
 
-Install Rust with [rustup](https://rustup.rs/) and a C compiler (`build-essential` on Debian and Ubuntu), then:
+**Ready-made binary:** download the file for your machine (x86_64 or aarch64 Linux) from
+[Releases](https://github.com/v1nc3t/FoodPal/releases), then:
+
+```sh
+tar xzf foodpal-v1.0.0-x86_64-linux.tar.gz
+./foodpal-v1.0.0-x86_64-linux/foodpal
+```
+
+**From source:** install Rust with [rustup](https://rustup.rs/) and a C compiler (`build-essential` on Debian and Ubuntu), then:
 
 ```sh
 git clone https://github.com/v1nc3t/FoodPal.git
