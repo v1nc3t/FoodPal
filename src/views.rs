@@ -179,8 +179,8 @@ pub struct Shell {
     pub folders: Vec<Folder>,
     pub counts: Counts,
     pub back: String,
-    /// True when a password is set: the sidebar then has a "Sign out" button.
-    pub sign_out: bool,
+    /// Who is signed in (None only on error pages that could not tell).
+    pub user: Option<crate::auth::Account>,
 }
 
 impl Shell {
@@ -190,7 +190,7 @@ impl Shell {
             folders: Vec::new(),
             counts: Counts::default(),
             back: "/".into(),
-            sign_out: false,
+            user: None,
         }
     }
 
@@ -430,9 +430,12 @@ fn sidebar(sh: &Shell, p: &Page) -> Html {
                         button.theme-btn type="submit" aria-label=(theme_label) title=(theme_label) { (icon(theme_icon)) }
                     }
                 }
-                @if sh.sign_out {
-                    form.side-signout method="post" action="/logout" {
-                        button.side-item type="submit" { (icon("log-out")) span.side-name { "Sign out" } }
+                @if let Some(u) = &sh.user {
+                    div.side-row {
+                        (side_item("/settings#account", "user", &u.username, None, None))
+                        form method="post" action="/logout" {
+                            button.theme-btn type="submit" aria-label="Sign out" title="Sign out" { (icon("log-out")) }
+                        }
                     }
                 }
             }
@@ -508,22 +511,76 @@ fn layout(sh: &Shell, p: Page, body: Html) -> Html {
 }
 
 /// The sign-in page: a card in the middle of the screen, no sidebar (there is nothing to open yet).
-pub fn login(pf: &Appearance, error: Option<&str>, next: &str) -> Html {
+/// `username` refills the field after a failed attempt.
+pub fn login(pf: &Appearance, error: Option<&str>, username: &str, next: &str) -> Html {
     document(pf, "Sign in", html! {
         main.login id="main" {
             form.login-card method="post" action="/login" {
                 div.login-brand { (icon_c("logo", "logo")) h1 { "FoodPal" } }
-                p.muted { "Enter the password to continue." }
+                p.muted { "Sign in to continue." }
                 (alert(error))
                 input type="hidden" name="next" value=(next);
                 div.field {
-                    label for="password" { "Password" }
-                    input id="password" name="password" type="password" required autofocus autocomplete="current-password";
+                    label for="username" { "Username" }
+                    input id="username" name="username" required maxlength=(crate::auth::USERNAME_MAX) value=(username)
+                        autofocus[username.is_empty()] autocomplete="username" autocapitalize="none" spellcheck="false";
                 }
-                button.btn.primary.block type="submit" { (icon("log-out")) span { "Sign in" } }
+                div.field {
+                    label for="password" { "Password" }
+                    input id="password" name="password" type="password" required maxlength=(crate::auth::PASSWORD_MAX)
+                        autofocus[!username.is_empty()] autocomplete="current-password";
+                }
+                button.btn.primary.block type="submit" { (icon("log-in")) span { "Sign in" } }
+                p.hint { "No account? Ask the person who runs this FoodPal to add you." }
             }
         }
     })
+}
+
+/// The first start: whoever has the setup code from FoodPal's log creates the admin account.
+pub fn setup(pf: &Appearance, error: Option<&str>, username: &str) -> Html {
+    document(pf, "Set up", html! {
+        main.login id="main" {
+            form.login-card method="post" action="/setup" {
+                div.login-brand { (icon_c("logo", "logo")) h1 { "Welcome to FoodPal" } }
+                p.muted { "Create the admin account. You can add other people later in Settings." }
+                (alert(error))
+                div.field {
+                    label for="code" { "Setup code" }
+                    input.mono id="code" name="code" required maxlength="40" autocomplete="off" autocapitalize="characters" spellcheck="false"
+                        autofocus placeholder="ABCD-EFGH-JKLM" aria-describedby="code-help";
+                    p.hint id="code-help" {
+                        "FoodPal prints it in its log when it starts. With Docker: " code { "docker compose logs foodpal" } "."
+                    }
+                }
+                (new_account_fields(username))
+                button.btn.primary.block type="submit" { (icon("user-plus")) span { "Create admin account" } }
+            }
+        }
+    })
+}
+
+/// Username, password and its repetition, for a new account.
+fn new_account_fields(username: &str) -> Html {
+    html! {
+        div.field {
+            label for="username" { "Username" }
+            input id="username" name="username" required maxlength=(crate::auth::USERNAME_MAX) pattern="[A-Za-z0-9._\\-]+" value=(username)
+                autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="username-help";
+            p.hint id="username-help" { "Letters, digits, dots, dashes or underscores." }
+        }
+        div.field {
+            label for="password" { "Password" }
+            input id="password" name="password" type="password" required minlength=(crate::auth::PASSWORD_MIN) maxlength=(crate::auth::PASSWORD_MAX)
+                autocomplete="new-password" aria-describedby="password-help";
+            p.hint id="password-help" { "At least 8 characters." }
+        }
+        div.field {
+            label for="confirm" { "Repeat password" }
+            input id="confirm" name="confirm" type="password" required minlength=(crate::auth::PASSWORD_MIN) maxlength=(crate::auth::PASSWORD_MAX)
+                autocomplete="new-password";
+        }
+    }
 }
 
 fn new_recipe_button(href: &str) -> Html {
@@ -977,7 +1034,7 @@ pub fn recipe_form(
                         div.grid-2 {
                             div.field {
                                 label for="servings" { "Servings" }
-                                input.mono id="servings" name="servings" type="number" inputmode="numeric" min="1" step="1" required value=(f.servings);
+                                input.mono id="servings" name="servings" type="number" inputmode="numeric" min="1" max="1000" step="1" required value=(f.servings);
                             }
                             div.field {
                                 label for="folder_id" { "Folder" }
@@ -1169,7 +1226,8 @@ pub fn url_host(url: &str) -> Option<String> {
             .filter(|s| s.eq_ignore_ascii_case(scheme))
             .map(|_| &url[scheme.len()..])
     })?;
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    // Browsers read `\` as `/`, so "https://evil.example\@trusted.example" would show one host and open another.
+    if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -1377,7 +1435,7 @@ pub fn recipe(
                                 } @else {
                                     span.step.off aria-hidden="true" { (icon("minus")) }
                                 }
-                                input.mono id="servings" name="servings" type="number" inputmode="numeric" min="1" step="1" value=(n);
+                                input.mono id="servings" name="servings" type="number" inputmode="numeric" min="1" max="1000" step="1" value=(n);
                                 a.step href={"/recipes/" (id) "?servings=" (n.saturating_add(1))} aria-label="More servings" { (icon("plus")) }
                             }
                             button.btn.sm.update type="submit" { "Update" }
@@ -1763,18 +1821,41 @@ fn about_count(n: usize) -> String {
     if n >= 1000 { format!("{},{:03}", n / 1000, n % 1000) } else { n.to_string() }
 }
 
-pub fn settings(sh: &Shell) -> Html {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Section {
+    Account,
+    People,
+}
+
+/// A message on the settings page, shown in its section. `draft` refills the username of "Add a person".
+pub struct SettingsNotice<'a> {
+    pub section: Section,
+    pub error: bool,
+    pub text: &'a str,
+    pub draft: String,
+}
+
+/// The settings page. `people` is everyone (only filled for an admin, who sees the People section).
+pub fn settings(sh: &Shell, people: &[crate::auth::Account], msg: Option<&SettingsNotice>) -> Html {
     let mut page = Page::new("Settings", Active::Settings);
     page.crumbs.push(("Settings".into(), None));
     let pf = &sh.prefs;
+    let me = sh.user.as_ref();
+    let admin = me.is_some_and(|u| u.admin);
+    let note = |section: Section| html! {
+        @if let Some(m) = msg.filter(|m| m.section == section) { (notice(if m.error { "error" } else { "success" }, m.text)) }
+    };
+    let draft = msg.filter(|m| m.section == Section::People).map_or("", |m| m.draft.as_str());
     let body = html! {
         header.pagehead {
-            div.ph-title { span.ph-ico { (icon("settings")) } div { h1 { "Settings" } p.muted { "Saved on this server and applied everywhere." } } }
+            div.ph-title { span.ph-ico { (icon("settings")) } div { h1 { "Settings" } p.muted { "Appearance is saved for you. Everything else is shared by everyone who signs in." } } }
         }
         div.settings {
             nav.settings-nav aria-label="Settings sections" {
                 a href="#appearance" { (icon("palette")) "Appearance" }
-                a href="#data" { (icon("hard-drive")) "Data" }
+                a href="#account" { (icon("user")) "Account" }
+                @if admin { a href="#people" { (icon("users")) "People" } }
+                @if admin { a href="#data" { (icon("hard-drive")) "Data" } }
                 a href="#nutrition-data" { (icon("database")) "Nutrition data" }
                 a href="#about" { (icon("info")) "About" }
             }
@@ -1801,6 +1882,107 @@ pub fn settings(sh: &Shell) -> Html {
                         div.setting-save.no-js-only { button.btn.primary type="submit" { "Save appearance" } }
                     }
                 }
+                @if let Some(me) = me {
+                    section.card id="account" aria-labelledby="account-h" {
+                        h2 id="account-h" { "Account" }
+                        p.muted { "Signed in as " strong { (me.username) } @if me.admin { " (admin)" } "." }
+                        (note(Section::Account))
+                        form.account-form method="post" action="/settings/password" {
+                            h3 { "Change your password" }
+                            // For password managers: which account this password belongs to.
+                            input type="hidden" name="username" autocomplete="username" value=(me.username);
+                            div.field {
+                                label for="current" { "Current password" }
+                                input id="current" name="current" type="password" required maxlength=(crate::auth::PASSWORD_MAX) autocomplete="current-password";
+                            }
+                            div.grid-2 {
+                                div.field {
+                                    label for="new-password" { "New password" }
+                                    input id="new-password" name="password" type="password" required minlength=(crate::auth::PASSWORD_MIN)
+                                        maxlength=(crate::auth::PASSWORD_MAX) autocomplete="new-password" aria-describedby="new-password-help";
+                                    p.hint id="new-password-help" { "At least 8 characters. Your other devices are signed out." }
+                                }
+                                div.field {
+                                    label for="confirm-password" { "Repeat new password" }
+                                    input id="confirm-password" name="confirm" type="password" required minlength=(crate::auth::PASSWORD_MIN)
+                                        maxlength=(crate::auth::PASSWORD_MAX) autocomplete="new-password";
+                                }
+                            }
+                            div.form-actions { button.btn.primary type="submit" { (icon("key-round")) span { "Change password" } } }
+                        }
+                    }
+                }
+                @if let Some(me) = me.filter(|u| u.admin) {
+                    section.card id="people" aria-labelledby="people-h" {
+                        h2 id="people-h" { "People" }
+                        p.muted { "Everyone here signs in with their own username and password and shares the same recipes, folders, ingredients and shopping list. Admins can also add and remove people and download backups." }
+                        (note(Section::People))
+                        ul.people aria-label="People who can sign in" {
+                            @for p in people {
+                                li.setting {
+                                    div.setting-text {
+                                        h3.person-name {
+                                            (icon("user")) span { (p.username) }
+                                            @if p.admin { span.chip { "Admin" } }
+                                            @if p.id == me.id { span.chip.more { "You" } }
+                                        }
+                                    }
+                                    @if p.id != me.id {
+                                        div.setting-ctl.person-actions {
+                                            details.menu {
+                                                summary.btn.sm { (icon("key-round")) span { "Set password" } }
+                                                div.menu-panel {
+                                                    form method="post" action=(format!("/settings/people/{}/password", p.id)) {
+                                                        p.menu-title { "New password for " (p.username) }
+                                                        div.field {
+                                                            label for=(format!("pw-{}", p.id)) { "Password" }
+                                                            input.mono id=(format!("pw-{}", p.id)) name="password" type="text" required
+                                                                minlength=(crate::auth::PASSWORD_MIN) maxlength=(crate::auth::PASSWORD_MAX)
+                                                                autocomplete="off" autocapitalize="none" spellcheck="false";
+                                                            p.hint { "Give it to them. They are signed out everywhere." }
+                                                        }
+                                                        div.form-actions { button.btn.primary.sm type="submit" { "Set password" } }
+                                                    }
+                                                }
+                                            }
+                                            (action_form(
+                                                &format!("/settings/people/{}/delete", p.id), "ghost danger sm", "trash", "Remove", false,
+                                                Some((&format!("Remove \u{201c}{}\u{201d}? They can no longer sign in. Recipes stay.", p.username), "Remove")),
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        form.add-person method="post" action="/settings/people" {
+                            h3 { "Add a person" }
+                            div.grid-2 {
+                                div.field {
+                                    label for="person-username" { "Username" }
+                                    input id="person-username" name="username" required maxlength=(crate::auth::USERNAME_MAX) pattern="[A-Za-z0-9._\\-]+"
+                                        value=(draft) autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="person-username-help";
+                                    p.hint id="person-username-help" { "Letters, digits, dots, dashes or underscores." }
+                                }
+                                div.field {
+                                    label for="person-password" { "Password" }
+                                    input.mono id="person-password" name="password" type="text" required minlength=(crate::auth::PASSWORD_MIN)
+                                        maxlength=(crate::auth::PASSWORD_MAX) autocomplete="off" autocapitalize="none" spellcheck="false"
+                                        aria-describedby="person-password-help";
+                                    p.hint id="person-password-help" { "At least 8 characters. Give it to them; they can change it." }
+                                }
+                            }
+                            div.switch-row {
+                                label.switch {
+                                    input id="person-admin" type="checkbox" role="switch" name="admin" value="1";
+                                    span.track aria-hidden="true" {}
+                                }
+                                label for="person-admin" { "Admin" span.hint { " \u{b7} can add and remove people and download backups" } }
+                            }
+                            div.form-actions { button.btn.primary type="submit" { (icon("user-plus")) span { "Add person" } } }
+                        }
+                    }
+                }
+                @if admin {
                 section.card id="data" aria-labelledby="data-h" {
                     h2 id="data-h" { "Data" }
                     p.muted { "Recipes, ingredients, photos, the shopping list and these settings live in one database file on the server." }
@@ -1815,6 +1997,7 @@ pub fn settings(sh: &Shell) -> Html {
                             li { "Start FoodPal again." }
                         }
                     }
+                }
                 }
                 section.card id="nutrition-data" aria-labelledby="nutrition-data-h" {
                     h2 id="nutrition-data-h" { "Nutrition data" }
@@ -1896,7 +2079,7 @@ mod tests {
                 shopping: 2,
             },
             back: "/".into(),
-            sign_out: false,
+            user: None,
         }
     }
 
@@ -2150,6 +2333,8 @@ mod tests {
             "https://example.com/a b",
             "https://exa\nmple.com",
             "https://<script>.com",
+            "https://evil.example\\@trusted.example/login",
+            "https://evil.example\\.trusted.example",
         ] {
             assert_eq!(h(bad), None, "{bad:?}");
         }
@@ -2199,7 +2384,7 @@ mod tests {
 
     #[test]
     fn login_page_has_no_sidebar_and_escapes_next() {
-        let s = login(&Appearance::default(), Some("Wrong password"), "/a?b=\"><script>alert(1)</script>").into_string();
+        let s = login(&Appearance::default(), Some("Wrong password"), "<b>ann</b>", "/a?b=\"><script>alert(1)</script>").into_string();
         assert!(s.contains("Wrong password"));
         assert!(s.contains(r#"type="password""#) && s.contains(r#"action="/login""#));
         assert!(!s.contains("<script>alert(1)"), "next is escaped");

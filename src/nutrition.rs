@@ -177,7 +177,9 @@ const MAX_HITS: usize = 8;
 /// names with every word at a word start, the rest. Within a rank names with the word "raw" or "average" come first,
 /// then shorter names, then alphabetical. At most 8 hits; a blank query finds nothing.
 pub fn search(q: &str) -> Vec<Hit> {
-    search_in(&FOODS.foods, q)
+    // A long query is many words, each a scan of every food: keep it short.
+    let q: String = q.chars().take(crate::db::SEARCH_MAX).collect();
+    search_in(&FOODS.foods, &q)
 }
 
 /// A query word and its likely singulars, the best guess last: "tomatoes" -> tomatoes, tomatoe, tomato.

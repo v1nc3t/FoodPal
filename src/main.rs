@@ -7,7 +7,8 @@ mod views;
 
 use axum::{
     Form, Json, Router,
-    extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State},
+    Extension,
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -17,9 +18,10 @@ use db::{Ingredient, Line, RecipeInput, Scope};
 use maud::Html;
 use rusqlite::Connection;
 use serde::Deserialize;
+use auth::Account;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 use views::{Card, Flash, IngredientForm, ListQuery, RecipeForm, RowForm, Shell};
 
 #[derive(Clone)]
@@ -35,15 +37,15 @@ impl AppState {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// What every page needs around its content: appearance, folders and counts for the sidebar.
-    fn shell(&self, back: &str) -> rusqlite::Result<Shell> {
+    /// What every page needs around its content: the person's appearance, folders and counts for the sidebar.
+    fn shell(&self, back: &str, user: Option<Account>) -> rusqlite::Result<Shell> {
         let c = self.db();
         Ok(Shell {
-            prefs: prefs::load(&c)?,
+            prefs: prefs::load(&c, user.as_ref().map(|u| u.id))?,
             folders: db::folders(&c)?,
             counts: db::counts(&c)?,
             back: back.into(),
-            sign_out: self.auth.enabled(),
+            user,
         })
     }
 }
@@ -58,12 +60,14 @@ impl FromRequestParts<AppState> for Shell {
             (&Method::GET, _) => parts.uri.path_and_query().map_or("/", |p| p.as_str()),
             _ => "/",
         };
-        Ok(s.shell(back)?)
+        Ok(s.shell(back, parts.extensions.get::<Account>().cloned())?)
     }
 }
 
 enum AppError {
     NotFound,
+    /// Only an admin may do this.
+    Forbidden,
     BadRequest(String),
     Internal(String),
 }
@@ -89,6 +93,11 @@ impl IntoResponse for AppError {
                 "Page not found",
                 "We could not find that page.".to_string(),
             ),
+            AppError::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "Admins only",
+                "Only an admin can do that. Ask the person who runs FoodPal.".to_string(),
+            ),
             AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "Request not accepted", m),
             AppError::Internal(e) => {
                 eprintln!("internal error: {e}");
@@ -109,6 +118,7 @@ impl IntoResponse for AppError {
 /// `IntoResponse` cannot do because it has no access to the database.
 async fn error_pages(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let api = req.uri().path().starts_with("/api/");
+    let user = req.extensions().get::<Account>().cloned();
     let res = next.run(req).await;
     let status = res.status();
     let page = match res.extensions().get::<ErrorPage>().cloned() {
@@ -138,7 +148,11 @@ async fn error_pages(State(s): State<AppState>, req: Request, next: Next) -> Res
         }
         None => return res,
     };
-    let sh = s.shell("/").unwrap_or_else(|_| Shell::plain());
+    // Signed-out visitors (sign-in and setup pages, assets) get a page without folders or counts: those are data too.
+    let sh = match user {
+        Some(u) => s.shell("/", Some(u)).unwrap_or_else(|_| Shell::plain()),
+        None => Shell::plain(),
+    };
     (status, views::error_page(&sh, page.title, &page.message)).into_response()
 }
 
@@ -159,6 +173,7 @@ fn app(state: AppState) -> Router {
         .route("/assets/app.js", get(js))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
+        .route("/setup", get(setup_page).post(setup))
         .route("/recipes", post(create_recipe))
         .route("/recipes/new", get(new_recipe))
         .route("/recipes/{id}", get(show_recipe).post(update_recipe))
@@ -191,19 +206,42 @@ fn app(state: AppState) -> Router {
         .route("/ingredients/{id}/delete", post(delete_ingredient))
         .route("/settings", get(settings))
         .route("/settings/appearance", post(save_appearance))
+        .route("/settings/password", post(change_password))
+        .route("/settings/people", post(add_person))
+        .route("/settings/people/{id}/password", post(reset_person_password))
+        .route("/settings/people/{id}/delete", post(remove_person))
         .route("/settings/backup", get(backup))
         .route("/api/ingredients", get(api_ingredients))
         .route("/api/lookup", get(lookup))
         .route("/api/barcode/{code}", get(barcode))
         .fallback(|| async { AppError::NotFound })
         .layer(middleware::from_fn_with_state(state.clone(), error_pages))
-        // Outermost: a visitor who is not signed in never reaches a handler or the database.
+        // A visitor who is not signed in never reaches a handler or the database.
         .layer(middleware::from_fn_with_state(state.clone(), gate))
+        // Outermost, so every answer has them, the gate's redirects included.
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
+const USAGE: &str = "Usage:
+  foodpal                            start the server
+  foodpal reset-password <username>  give an account a new random password (prints it)";
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     load_dotenv();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => {}
+        ["reset-password", username] => return reset_password(username),
+        ["-h" | "--help" | "help"] => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -238,7 +276,11 @@ fn db_path(foodpal_db: Option<&str>, xdg_data_home: Option<&str>, home: Option<&
 /// leaves a half-copied database behind, and the old file is only read. Returns the old file if it was copied.
 fn prepare_default_db(path: &std::path::Path, cwd: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| std::io::Error::other(format!("could not create {}: {e}", dir.display())))?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700); // only for folders it creates
+        builder.create(dir).map_err(|e| std::io::Error::other(format!("could not create {}: {e}", dir.display())))?;
     }
     let old = cwd.join("foodpal.db");
     if path.exists() || !old.is_file() {
@@ -286,7 +328,8 @@ fn load_dotenv() {
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// The database file (see `db_path`), with the default one prepared.
+fn database_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let explicit = env_opt("FOODPAL_DB");
     let cwd = std::env::current_dir()?;
     let path = db_path(explicit.as_deref(), env_opt("XDG_DATA_HOME").as_deref(), std::env::home_dir().as_deref(), &cwd);
@@ -295,19 +338,44 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         println!("Copied {} to {}. The old file is no longer used.", old.display(), path.display());
     }
+    Ok(cwd.join(path))
+}
+
+/// `foodpal reset-password <username>`: for when nobody can sign in as an admin any more. Sets a new random password,
+/// prints it and signs that account out everywhere. Works while the server is running.
+fn reset_password(username: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let c = db::open(&database_path()?)?;
+    let Some((account, _)) = auth::login_record(&c, username.trim())? else {
+        let names: Vec<String> = auth::accounts(&c)?.into_iter().map(|a| a.username).collect();
+        let list = if names.is_empty() { "none yet; start FoodPal to create the first one".to_string() } else { names.join(", ") };
+        return Err(format!("no account named \"{username}\". Accounts: {list}").into());
+    };
+    let password = auth::random_code(16)?;
+    auth::set_password(&c, account.id, &auth::hash_password(&password)?, None)?;
+    println!("New password for {}: {password}", account.username);
+    println!("Sign in with it, then choose your own under Settings > Account.");
+    Ok(())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let path = database_path()?;
     let addr = env_or("FOODPAL_ADDR", "0.0.0.0:8080");
-    let password = Some(env_or("FOODPAL_PASSWORD", "")).filter(|p| !p.is_empty());
+    let conn = db::open(&path)?;
+    let auth = auth::Auth::new(auth::account_count(&conn)? == 0)?;
     let state = AppState {
-        db: Arc::new(Mutex::new(db::open(&path)?)),
+        db: Arc::new(Mutex::new(conn)),
         http: nutrition::client()?,
-        auth: Arc::new(auth::Auth::new(password)),
+        auth: Arc::new(auth),
     };
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("FoodPal listening on http://{addr} (database: {})", cwd.join(&path).display());
-    if state.auth.enabled() {
-        println!("Password protection is on (FOODPAL_PASSWORD).");
+    println!("FoodPal listening on http://{addr} (database: {})", path.display());
+    if env_opt("FOODPAL_PASSWORD").is_some() {
+        println!("FOODPAL_PASSWORD is no longer used: everyone signs in with their own account. You can remove it.");
     }
-    axum::serve(listener, app(state)).await?;
+    if let Some(code) = state.auth.setup_code() {
+        println!("No accounts yet. Open FoodPal in your browser and enter this setup code to create the admin account: {code}");
+    }
+    axum::serve(listener, app(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -438,9 +506,20 @@ struct Scale {
 
 /// A number of servings from a form or the query string: a whole number from 1 up. Anything else is ignored,
 /// which makes the page fall back to the recipe's own servings.
+/// Servings are a whole number from 1 to 1000.
+const SERVINGS_MAX: i64 = 1000;
+
 fn parse_servings(raw: Option<&str>) -> Option<i64> {
     raw.and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|n| *n >= 1)
+        .filter(|n| (1..=SERVINGS_MAX).contains(n))
+}
+
+/// Characters no name or text needs: control characters (`allow` lists the ones a field keeps, such as `\n`) and the
+/// invisible marks that flip the direction of text, which can make shown text read differently from what is stored.
+fn has_unsafe_char(text: &str, allow: &[char]) -> bool {
+    text.chars().any(|c| {
+        (c.is_control() && !allow.contains(&c)) || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
 }
 
 async fn show_recipe(
@@ -654,24 +733,31 @@ async fn move_recipe(
 /// Repeated `ingredient_id` / `quantity` / `unit` / `note` fields arrive in row order, so zip them back into rows;
 /// repeated `step` fields arrive in block order.
 /// A form without `note` fields (an older page) just has no notes.
+/// Reads the recipe form. Repeated fields are kept only up to a little over their limits, so a form with thousands of
+/// rows is refused by validation without ever being rendered back in full.
 fn parse_recipe_form(fields: Vec<(String, String)>) -> RecipeForm {
     let mut f = RecipeForm::default();
     let (mut ids, mut quantities, mut units, mut notes) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let push = |list: &mut Vec<String>, v: String, max: usize| {
+        if list.len() <= max {
+            list.push(v);
+        }
+    };
     for (k, v) in fields {
         match k.as_str() {
             "title" => f.title = v,
             "servings" => f.servings = v,
-            "step" => f.steps.push(v),
+            "step" => push(&mut f.steps, v, 2 * STEPS_MAX), // room for empty blocks, which are dropped
+            "ingredient_id" => push(&mut ids, v, ROWS_MAX + 10), // room for untouched rows, which are skipped
+            "quantity" => push(&mut quantities, v, ROWS_MAX + 10),
+            "unit" => push(&mut units, v, ROWS_MAX + 10),
+            "note" => push(&mut notes, v, ROWS_MAX + 10),
             "folder_id" => f.folder_id = v,
             "description" => f.description = v,
             "prep_minutes" => f.prep_minutes = v,
             "cook_minutes" => f.cook_minutes = v,
             "source_url" => f.source_url = v,
-            "ingredient_id" => ids.push(v),
-            "quantity" => quantities.push(v),
-            "unit" => units.push(v),
-            "note" => notes.push(v),
             _ => {}
         }
     }
@@ -701,6 +787,9 @@ fn number(s: &str, label: &str) -> Result<f64, String> {
 }
 
 const STEPS_MAX: usize = 100;
+const ROWS_MAX: usize = 200;
+/// Recipe titles and ingredient names (the forms say the same with maxlength).
+const NAME_MAX: usize = 200;
 const STEP_MAX: usize = 5000;
 const DESCRIPTION_MAX: usize = 500;
 const NOTE_MAX: usize = 100;
@@ -716,7 +805,7 @@ fn validate_description(raw: &str) -> Result<String, String> {
             "The description has at most {DESCRIPTION_MAX} characters."
         ));
     }
-    if text.chars().any(|c| c.is_control() && c != '\n') {
+    if has_unsafe_char(text, &['\n']) {
         return Err("The description cannot contain control characters.".into());
     }
     Ok(text.to_string())
@@ -726,11 +815,14 @@ fn validate_description(raw: &str) -> Result<String, String> {
 fn validate_steps(raw: &[String]) -> Result<Vec<String>, String> {
     let mut steps = Vec::new();
     for (n, s) in raw.iter().enumerate() {
-        let text = s.replace("\r\n", "\n").replace('\r', "\n");
+        let text = s.replace("\r\n", "\n").replace('\r', "\n").replace('\t', " ");
         let text = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
         let text = text.trim();
         if text.chars().count() > STEP_MAX {
             return Err(format!("Step {} has more than {STEP_MAX} characters. Split it into two steps.", n + 1));
+        }
+        if has_unsafe_char(text, &['\n']) {
+            return Err(format!("Step {} cannot contain control characters.", n + 1));
         }
         if !text.is_empty() {
             steps.push(text.to_string());
@@ -776,24 +868,30 @@ fn validate_note(raw: &str) -> Result<String, String> {
     if note.chars().count() > NOTE_MAX {
         return Err(format!("Ingredient notes have at most {NOTE_MAX} characters."));
     }
-    if note.chars().any(char::is_control) {
+    if has_unsafe_char(note, &[]) {
         return Err("Ingredient notes cannot contain control characters.".into());
     }
     Ok(note.to_string())
 }
 
-fn validate_recipe(f: &RecipeForm) -> Result<RecipeInput, String> {
-    let title = f.title.trim().to_string();
-    if title.is_empty() {
-        return Err("Title is required.".into());
+/// A one-line name: required, at most `NAME_MAX` characters, no control characters.
+fn validate_name(raw: &str, label: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(format!("{label} is required."));
     }
-    let servings = f
-        .servings
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|n| *n >= 1)
-        .ok_or("Servings must be a whole number, at least 1.")?;
+    if name.chars().count() > NAME_MAX {
+        return Err(format!("{label} has at most {NAME_MAX} characters."));
+    }
+    if has_unsafe_char(name, &[]) {
+        return Err(format!("{label} cannot contain control characters."));
+    }
+    Ok(name.to_string())
+}
+
+fn validate_recipe(f: &RecipeForm) -> Result<RecipeInput, String> {
+    let title = validate_name(&f.title, "Title")?;
+    let servings = parse_servings(Some(&f.servings)).ok_or("Servings must be a whole number from 1 to 1000.")?;
     let folder_id = parse_folder_id(&f.folder_id)?;
     let description = validate_description(&f.description)?;
     let prep_minutes = validate_minutes(&f.prep_minutes, "Prep time")?;
@@ -818,6 +916,9 @@ fn validate_recipe(f: &RecipeForm) -> Result<RecipeInput, String> {
             unit: r.unit.clone(),
             note: validate_note(&r.note)?,
         });
+    }
+    if items.len() > ROWS_MAX {
+        return Err(format!("A recipe has at most {ROWS_MAX} ingredients."));
     }
     Ok(RecipeInput {
         title,
@@ -846,7 +947,7 @@ fn validate_folder_name(raw: &str) -> Result<String, String> {
             "Folder names have at most {FOLDER_NAME_MAX} characters."
         ));
     }
-    if name.chars().any(char::is_control) {
+    if has_unsafe_char(name, &[]) {
         return Err("Folder names cannot contain control characters.".into());
     }
     Ok(name.to_string())
@@ -1059,7 +1160,8 @@ async fn show_photo(State(s): State<AppState>, Path(id): Path<i64>) -> Res {
             (header::CONTENT_TYPE, mime),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             // The URL carries the photo's version, so a changed photo is a new URL and this one never goes stale.
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            // private: only for this browser, never a shared cache (the photo is behind the sign-in).
+            (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
         ],
         data,
     )
@@ -1100,7 +1202,7 @@ fn validate_shopping_name(raw: &str) -> Result<String, String> {
     if name.chars().count() > SHOPPING_NAME_MAX {
         return Err(format!("Items have at most {SHOPPING_NAME_MAX} characters."));
     }
-    if name.chars().any(char::is_control) {
+    if has_unsafe_char(name, &[]) {
         return Err("Items cannot contain control characters.".into());
     }
     Ok(name.to_string())
@@ -1303,10 +1405,7 @@ fn validate_piece_weight(raw: &str) -> Result<Option<f64>, String> {
 }
 
 fn validate_ingredient(f: &IngredientForm) -> Result<Ingredient, String> {
-    let name = f.name.trim().to_string();
-    if name.is_empty() {
-        return Err("Name is required.".into());
-    }
+    let name = validate_name(&f.name, "Name")?;
     Ok(Ingredient {
         id: 0,
         name,
@@ -1337,18 +1436,45 @@ async fn delete_ingredient(State(s): State<AppState>, sh: Shell, Path(id): Path<
 
 // ---------- settings ----------
 
-async fn settings(sh: Shell) -> Html {
-    views::settings(&sh)
+#[derive(Deserialize)]
+struct SettingsQuery {
+    #[serde(default)]
+    ok: String,
+}
+
+async fn settings(State(s): State<AppState>, Extension(me): Extension<Account>, sh: Shell, Query(q): Query<SettingsQuery>) -> Res<Html> {
+    // Fixed messages only: nothing from the address is shown.
+    let done = match q.ok.as_str() {
+        "password" => Some((views::Section::Account, "Your password was changed. Your other devices were signed out.")),
+        "added" => Some((views::Section::People, "Added. Give them their username and password; they can change the password under Settings.")),
+        "reset" => Some((views::Section::People, "Password set. They were signed out everywhere.")),
+        "removed" => Some((views::Section::People, "Removed. They were signed out everywhere.")),
+        _ => None,
+    };
+    let notice = done.map(|(section, text)| views::SettingsNotice { section, error: false, text, draft: String::new() });
+    settings_view(&s, &me, &sh, notice)
+}
+
+fn settings_view(s: &AppState, me: &Account, sh: &Shell, notice: Option<views::SettingsNotice>) -> Res<Html> {
+    let people = if me.admin { auth::accounts(&s.db())? } else { Vec::new() };
+    Ok(views::settings(sh, &people, notice.as_ref()))
+}
+
+/// The settings page again with an error next to the form in `section` (status 400). `draft` refills the username field.
+fn settings_error(s: &AppState, me: &Account, sh: &Shell, section: views::Section, text: &str, draft: &str) -> Res {
+    let notice = views::SettingsNotice { section, error: true, text, draft: draft.to_string() };
+    Ok((StatusCode::BAD_REQUEST, settings_view(s, me, sh, Some(notice))?).into_response())
 }
 
 /// Partial update of the appearance preferences. Any value outside its allowlist rejects the request (nothing is stored);
 /// `back` is only followed if it is a local path. Used by the settings form and the sidebar's theme toggle.
 async fn save_appearance(
     State(s): State<AppState>,
+    Extension(me): Extension<Account>,
     Form(fields): Form<Vec<(String, String)>>,
 ) -> Res {
     let update = prefs::parse_update(&fields).map_err(AppError::BadRequest)?;
-    prefs::save(&s.db(), &update)?;
+    prefs::save(&s.db(), me.id, &update)?;
     let back = fields
         .iter()
         .rev()
@@ -1357,8 +1483,10 @@ async fn save_appearance(
     redirect(back.unwrap_or("/settings"))
 }
 
-/// A consistent copy of the whole database (recipes, photos, shopping list, settings) as a file download.
-async fn backup(State(s): State<AppState>) -> Res {
+/// A consistent copy of the whole database (recipes, photos, shopping list, settings, accounts) as a file download.
+/// Admins only: it holds everyone's password hashes.
+async fn backup(State(s): State<AppState>, Extension(me): Extension<Account>) -> Res {
+    admin_only(&me)?;
     let (snapshot, date) = {
         let c = s.db();
         (db::snapshot(&c)?, db::today(&c)?)
@@ -1380,7 +1508,7 @@ async fn backup(State(s): State<AppState>) -> Res {
         .into_response())
 }
 
-// ---------- password ----------
+// ---------- accounts ----------
 
 /// Where to go after signing in: a path on this site, else the home page.
 fn after_login(next: &str) -> &str {
@@ -1402,30 +1530,113 @@ fn over_https(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }
 
-/// With a password set, everything except the sign-in page and the assets needs a session:
-/// pages send you to the sign-in page (and back afterwards), the JSON API and the page's own script requests get a 401.
-async fn gate(State(s): State<AppState>, req: Request, next: Next) -> Response {
+/// False for a request that changes something and was sent by another site (cross-site request forgery). Browsers say
+/// where a request comes from in `Sec-Fetch-Site`; older ones only in `Origin`, which must then name this host.
+/// Requests with neither (curl, scripts) are not from a browser page and pass: they still need a session.
+fn same_origin(method: &Method, headers: &HeaderMap) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(site) = get("sec-fetch-site") {
+        return site == "same-origin" || site == "none";
+    }
+    match get("origin") {
+        None => true,
+        Some(origin) => {
+            let host = origin.split_once("://").map_or("", |(_, h)| h);
+            [get("x-forwarded-host"), get(header::HOST.as_str())]
+                .into_iter()
+                .flatten()
+                .any(|h| h.eq_ignore_ascii_case(host))
+        }
+    }
+}
+
+/// Every page needs a signed-in account; only the sign-in page, the setup page and the assets do not. Pages send you to
+/// the sign-in page (and back afterwards), the JSON API and the page's own script requests get a 401. While there is no
+/// account yet, everything leads to the setup page. The signed-in account goes on the request for the handlers.
+async fn gate(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
+    if !same_origin(req.method(), req.headers()) {
+        return (StatusCode::FORBIDDEN, "Cross-site request refused").into_response();
+    }
     let path = req.uri().path();
-    if !s.auth.enabled() || path == "/login" || path.starts_with("/assets/") {
+    if path.starts_with("/assets/") {
         return next.run(req).await;
     }
-    if session_token(req.headers()).is_some_and(|t| s.auth.signed_in(t)) {
+    let api = path.starts_with("/api/") || req.headers().contains_key("x-requested-with");
+    if s.auth.setup_pending() {
+        return if path == "/setup" {
+            next.run(req).await
+        } else if api {
+            sign_in_required()
+        } else {
+            Redirect::to("/setup").into_response()
+        };
+    }
+    if path == "/login" || path == "/setup" {
         return next.run(req).await;
     }
-    if path.starts_with("/api/") || req.headers().contains_key("x-requested-with") {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Session realm=\"FoodPal\"")],
-            Json(serde_json::json!({ "error": "Sign in required" })),
-        )
-            .into_response();
-    }
-    // Only a page you were reading is worth coming back to; a POST would land on a page that does not exist.
-    let target = match (req.method(), req.uri().path_and_query()) {
-        (&Method::GET, Some(pq)) => format!("/login?next={}", views::urlenc(pq.as_str())),
-        _ => "/login".to_string(),
+    let account = match session_token(req.headers()).map(|t| auth::session_account(&s.db(), t)) {
+        Some(Ok(Some(a))) => a,
+        Some(Err(e)) => return AppError::from(e).into_response(),
+        _ if api => return sign_in_required(),
+        _ => {
+            // Only a page you were reading is worth coming back to; a POST would land on a page that does not exist.
+            let target = match (req.method(), req.uri().path_and_query()) {
+                (&Method::GET, Some(pq)) => format!("/login?next={}", views::urlenc(pq.as_str())),
+                _ => "/login".to_string(),
+            };
+            return Redirect::to(&target).into_response();
+        }
     };
-    Redirect::to(&target).into_response()
+    req.extensions_mut().insert(account);
+    next.run(req).await
+}
+
+fn sign_in_required() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Session realm=\"FoodPal\"")],
+        Json(serde_json::json!({ "error": "Sign in required" })),
+    )
+        .into_response()
+}
+
+/// Headers that keep the browser strict: scripts and styles only from FoodPal itself (photos may be data and blob
+/// previews), no framing by other sites, no guessing of content types, no full addresses sent to other sites.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    let set = |h: &mut HeaderMap, name: &'static str, value: &'static str| {
+        h.insert(name, header::HeaderValue::from_static(value));
+    };
+    set(
+        h,
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+         object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    );
+    set(h, "x-content-type-options", "nosniff");
+    set(h, "x-frame-options", "DENY");
+    set(h, "referrer-policy", "same-origin");
+    set(h, "cross-origin-opener-policy", "same-origin");
+    res
+}
+
+fn admin_only(me: &Account) -> Res<()> {
+    if me.admin { Ok(()) } else { Err(AppError::Forbidden) }
+}
+
+/// Starts a session for the account and sends the browser to `to` with its cookie.
+fn signed_in(s: &AppState, headers: &HeaderMap, account_id: i64, to: &str) -> Res {
+    let token = auth::new_token()?;
+    auth::start_session(&s.db(), account_id, &token)?;
+    Ok((
+        [(header::SET_COOKIE, auth::session_cookie(&token, over_https(headers)))],
+        Redirect::to(to),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -1439,52 +1650,231 @@ async fn login_page(
     headers: HeaderMap,
     Query(q): Query<LoginQuery>,
 ) -> Res {
-    if !s.auth.enabled() || session_token(&headers).is_some_and(|t| s.auth.signed_in(t)) {
+    let signed_in = match session_token(&headers) {
+        Some(t) => auth::session_account(&s.db(), t)?.is_some(),
+        None => false,
+    };
+    if signed_in {
         return redirect(after_login(&q.next));
     }
-    let prefs = prefs::load(&s.db())?;
-    Ok(views::login(&prefs, None, after_login(&q.next)).into_response())
+    let prefs = prefs::load(&s.db(), None)?;
+    Ok(views::login(&prefs, None, "", after_login(&q.next)).into_response())
 }
 
 #[derive(Deserialize)]
 struct LoginForm {
+    #[serde(default)]
+    username: String,
     #[serde(default)]
     password: String,
     #[serde(default)]
     next: String,
 }
 
-async fn login(State(s): State<AppState>, headers: HeaderMap, Form(f): Form<LoginForm>) -> Res {
-    if !s.auth.enabled() {
-        return redirect("/");
+async fn login(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(f): Form<LoginForm>,
+) -> Res {
+    let username = f.username.trim();
+    let refuse = |status: StatusCode, msg: &str| -> Res {
+        let prefs = prefs::load(&s.db(), None)?;
+        let name: String = username.chars().take(auth::USERNAME_MAX).collect();
+        Ok((status, views::login(&prefs, Some(msg), &name, after_login(&f.next))).into_response())
+    };
+    let keys = auth::attempt_keys(username, peer.ip());
+    if let Err(wait) = s.auth.try_attempt(&keys) {
+        return refuse(StatusCode::TOO_MANY_REQUESTS, &format!("Too many attempts. Try again in {}.", auth::minutes(wait)));
     }
-    if !s.auth.password_ok(&f.password) {
-        // shortcut: a fixed pause slows down guessing one request at a time; parallel guesses are not limited.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let prefs = prefs::load(&s.db())?;
-        let page = views::login(&prefs, Some("Wrong password"), after_login(&f.next));
-        return Ok((StatusCode::FORBIDDEN, page).into_response());
+    let found = if username.len() > auth::USERNAME_MAX || f.password.chars().count() > auth::PASSWORD_MAX {
+        None // could never match; still checked against the dummy below, so it takes as long
+    } else {
+        auth::login_record(&s.db(), username)?
+    };
+    let (account, hash) = found.unzip();
+    if !auth::verify_blocking(f.password.clone(), hash).await {
+        return refuse(StatusCode::FORBIDDEN, "Wrong username or password.");
     }
-    let token = s
-        .auth
-        .sign_in()
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok((
-        [(header::SET_COOKIE, auth::session_cookie(&token, over_https(&headers)))],
-        Redirect::to(after_login(&f.next)),
-    )
-        .into_response())
+    let Some(account) = account else { return refuse(StatusCode::FORBIDDEN, "Wrong username or password.") };
+    s.auth.forget(&keys[0].0);
+    signed_in(&s, &headers, account.id, after_login(&f.next))
 }
 
 async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Res {
     if let Some(token) = session_token(&headers) {
-        s.auth.sign_out(token);
+        auth::end_session(&s.db(), token)?;
     }
     Ok((
         [(header::SET_COOKIE, auth::clear_cookie(over_https(&headers)))],
-        Redirect::to(if s.auth.enabled() { "/login" } else { "/" }),
+        Redirect::to("/login"),
     )
         .into_response())
+}
+
+async fn setup_page(State(s): State<AppState>) -> Res {
+    if !s.auth.setup_pending() {
+        return redirect("/login");
+    }
+    let prefs = prefs::load(&s.db(), None)?;
+    Ok(views::setup(&prefs, None, "").into_response())
+}
+
+#[derive(Deserialize)]
+struct SetupForm {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    confirm: String,
+}
+
+/// Creates the first account, an admin, for whoever has the setup code from the log, and signs them in.
+async fn setup(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(f): Form<SetupForm>,
+) -> Res {
+    if !s.auth.setup_pending() {
+        return redirect("/login");
+    }
+    let refuse = |status: StatusCode, msg: &str| -> Res {
+        let prefs = prefs::load(&s.db(), None)?;
+        let name: String = f.username.trim().chars().take(auth::USERNAME_MAX).collect();
+        Ok((status, views::setup(&prefs, Some(msg), &name)).into_response())
+    };
+    if let Err(wait) = s.auth.try_attempt(&[auth::address_key(peer.ip())]) {
+        return refuse(StatusCode::TOO_MANY_REQUESTS, &format!("Too many attempts. Try again in {}.", auth::minutes(wait)));
+    }
+    if !s.auth.setup_code_ok(&f.code) {
+        return refuse(StatusCode::FORBIDDEN, "That setup code is not right. FoodPal prints it in its log when it starts.");
+    }
+    let username = match auth::clean_username(&f.username) {
+        Ok(u) => u,
+        Err(m) => return refuse(StatusCode::BAD_REQUEST, m),
+    };
+    if let Err(m) = auth::check_new_password(&f.password, &f.confirm) {
+        return refuse(StatusCode::BAD_REQUEST, m);
+    }
+    let hash = auth::hash_blocking(f.password.clone()).await.map_err(AppError::Internal)?;
+    let id = auth::create_first_admin(&s.db(), username, &hash)?;
+    s.auth.setup_done();
+    match id {
+        Some(id) => signed_in(&s, &headers, id, "/"),
+        None => redirect("/login"), // someone else finished setup first
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordForm {
+    #[serde(default)]
+    current: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    confirm: String,
+}
+
+/// Your own new password. Needs the current one (counted like a sign-in attempt); signs out your other devices.
+async fn change_password(
+    State(s): State<AppState>,
+    Extension(me): Extension<Account>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    sh: Shell,
+    Form(f): Form<PasswordForm>,
+) -> Res {
+    let fail = |msg: &str| settings_error(&s, &me, &sh, views::Section::Account, msg, "");
+    if let Err(wait) = s.auth.try_attempt(&auth::attempt_keys(&me.username, peer.ip())) {
+        return fail(&format!("Too many attempts. Try again in {}.", auth::minutes(wait)));
+    }
+    let hash = auth::password_hash(&s.db(), me.id)?;
+    if f.current.chars().count() > auth::PASSWORD_MAX || !auth::verify_blocking(f.current.clone(), hash).await {
+        return fail("Your current password is not right.");
+    }
+    s.auth.forget(&auth::attempt_keys(&me.username, peer.ip())[0].0);
+    if let Err(m) = auth::check_new_password(&f.password, &f.confirm) {
+        return fail(m);
+    }
+    let hash = auth::hash_blocking(f.password.clone()).await.map_err(AppError::Internal)?;
+    auth::set_password(&s.db(), me.id, &hash, session_token(&headers))?;
+    redirect("/settings?ok=password#account")
+}
+
+#[derive(Deserialize)]
+struct PersonForm {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    /// "1" when the box is ticked.
+    #[serde(default)]
+    admin: String,
+}
+
+async fn add_person(State(s): State<AppState>, Extension(me): Extension<Account>, sh: Shell, Form(f): Form<PersonForm>) -> Res {
+    admin_only(&me)?;
+    let draft: String = f.username.trim().chars().take(auth::USERNAME_MAX).collect();
+    let fail = |msg: &str| settings_error(&s, &me, &sh, views::Section::People, msg, &draft);
+    let username = match auth::clean_username(&f.username) {
+        Ok(u) => u,
+        Err(m) => return fail(m),
+    };
+    if let Err(m) = auth::check_new_password(&f.password, &f.password) {
+        return fail(m);
+    }
+    let hash = auth::hash_blocking(f.password.clone()).await.map_err(AppError::Internal)?;
+    let created = auth::create_account(&s.db(), username, &hash, f.admin == "1"); // the lock must be gone before `fail` renders
+    match created {
+        Ok(_) => redirect("/settings?ok=added#people"),
+        Err(e) if db::is_constraint(&e) => fail("That username is taken."),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewPasswordForm {
+    #[serde(default)]
+    password: String,
+}
+
+/// An admin sets someone else's password (they forgot theirs). Signs them out everywhere.
+async fn reset_person_password(
+    State(s): State<AppState>,
+    Extension(me): Extension<Account>,
+    sh: Shell,
+    Path(id): Path<i64>,
+    Form(f): Form<NewPasswordForm>,
+) -> Res {
+    admin_only(&me)?;
+    if id == me.id {
+        return Err(AppError::BadRequest("Change your own password under Account.".into()));
+    }
+    if let Err(m) = auth::check_new_password(&f.password, &f.password) {
+        return settings_error(&s, &me, &sh, views::Section::People, m, "");
+    }
+    let hash = auth::hash_blocking(f.password.clone()).await.map_err(AppError::Internal)?;
+    if !auth::set_password(&s.db(), id, &hash, None)? {
+        return Err(AppError::NotFound);
+    }
+    redirect("/settings?ok=reset#people")
+}
+
+async fn remove_person(State(s): State<AppState>, Extension(me): Extension<Account>, Path(id): Path<i64>) -> Res {
+    admin_only(&me)?;
+    if id == me.id {
+        return Err(AppError::BadRequest("You cannot remove yourself. Another admin can.".into()));
+    }
+    let removed = auth::delete_account(&s.db(), id)?;
+    match removed {
+        auth::Removed::Yes => redirect("/settings?ok=removed#people"),
+        auth::Removed::NoSuchAccount => Err(AppError::NotFound),
+        auth::Removed::LastAdmin => Err(AppError::BadRequest("FoodPal needs at least one admin.".into())),
+    }
 }
 
 // ---------- lookups ----------
@@ -2302,8 +2692,214 @@ mod tests {
     #[test]
     fn servings_from_forms() {
         assert_eq!(parse_servings(Some(" 6 ")), Some(6));
-        for bad in [None, Some(""), Some("0"), Some("-2"), Some("x"), Some("1.5")] {
+        assert_eq!(parse_servings(Some("1000")), Some(1000));
+        for bad in [None, Some(""), Some("0"), Some("-2"), Some("x"), Some("1.5"), Some("1001"), Some("9223372036854775807")] {
             assert_eq!(parse_servings(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn unsafe_characters_are_refused() {
+        assert!(!has_unsafe_char("Cr\u{e8}me br\u{fb}l\u{e9}e \u{1f36e}", &[]));
+        assert!(!has_unsafe_char("line\nline", &['\n']));
+        for bad in ["a\0b", "a\nb", "a\x1b[31m", "a\u{7f}", "gnp.\u{202e}exe", "a\u{2066}b"] {
+            assert!(has_unsafe_char(bad, &[]), "{bad:?}");
+        }
+        assert!(validate_folder_name("Soups\u{202e}").is_err());
+        assert!(validate_shopping_name("milk\0").is_err());
+        assert!(validate_steps(&["Stir\u{1b}".into()]).is_err());
+        assert_eq!(validate_steps(&["Stir\tgently".into()]).unwrap(), ["Stir gently"], "tabs from pasted text become spaces");
+    }
+
+    #[test]
+    fn huge_recipe_forms_are_cut_short_and_refused() {
+        let mut fields = vec![("title".to_string(), "Soup".to_string()), ("servings".to_string(), "2".to_string())];
+        for _ in 0..10_000 {
+            fields.push(("ingredient_id".into(), "1".into()));
+            fields.push(("quantity".into(), "1".into()));
+            fields.push(("unit".into(), "g".into()));
+            fields.push(("step".into(), "Stir.".into()));
+        }
+        let f = parse_recipe_form(fields);
+        assert!(f.rows.len() <= ROWS_MAX + 11 && f.steps.len() <= 2 * STEPS_MAX + 1, "{} rows", f.rows.len());
+        assert!(validate_recipe(&f).unwrap_err().contains("at most"));
+        let mut long = RecipeForm { title: "x".repeat(NAME_MAX + 1), servings: "1".into(), ..Default::default() };
+        assert!(validate_recipe(&long).unwrap_err().contains("at most 200"));
+        long.title = "Tab\there".into();
+        assert!(validate_recipe(&long).is_err());
+        long.title = "\u{e9}".repeat(NAME_MAX);
+        assert!(validate_recipe(&long).is_ok(), "characters are counted, not bytes");
+    }
+
+    #[test]
+    fn cross_site_changes_are_refused() {
+        let h = |pairs: &[(&'static str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(*k, v.parse().unwrap());
+            }
+            m
+        };
+        let host = ("host", "food.local:8080");
+        assert!(same_origin(&Method::GET, &h(&[("sec-fetch-site", "cross-site")])), "reading is fine");
+        assert!(same_origin(&Method::POST, &h(&[("sec-fetch-site", "same-origin")])));
+        assert!(!same_origin(&Method::POST, &h(&[("sec-fetch-site", "cross-site")])));
+        assert!(!same_origin(&Method::POST, &h(&[("sec-fetch-site", "same-site")])), "a sibling subdomain is another site");
+        assert!(same_origin(&Method::POST, &h(&[host, ("origin", "http://food.local:8080")])));
+        assert!(same_origin(&Method::POST, &h(&[host, ("origin", "https://FOOD.local:8080")])));
+        assert!(!same_origin(&Method::POST, &h(&[host, ("origin", "http://evil.example")])));
+        assert!(!same_origin(&Method::POST, &h(&[host, ("origin", "null")])));
+        assert!(!same_origin(&Method::POST, &h(&[host, ("origin", "http://food.local:8080.evil.example")])));
+        assert!(same_origin(&Method::POST, &h(&[host, ("x-forwarded-host", "food.example.org"), ("origin", "https://food.example.org")])));
+        assert!(same_origin(&Method::POST, &h(&[host])), "no browser headers: not a browser page");
+    }
+
+    /// The whole app on a free local port with a new database: its address and setup code.
+    async fn start_app(tmp: &TempDir) -> (String, String) {
+        let conn = db::open(&tmp.0.join("t.db")).unwrap();
+        let state = AppState {
+            auth: Arc::new(auth::Auth::new(auth::account_count(&conn).unwrap() == 0).unwrap()),
+            db: Arc::new(Mutex::new(conn)),
+            http: nutrition::client().unwrap(),
+        };
+        let code = state.auth.setup_code().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        (base, code)
+    }
+
+    struct Client {
+        base: String,
+        http: reqwest::Client,
+    }
+
+    impl Client {
+        async fn get(&self, path: &str, cookie: &str) -> reqwest::Response {
+            self.http.get(format!("{}{path}", self.base)).header("cookie", cookie).send().await.unwrap()
+        }
+
+        async fn post(&self, path: &str, cookie: &str, form: &[(&str, &str)]) -> reqwest::Response {
+            self.http.post(format!("{}{path}", self.base)).header("cookie", cookie).header("content-type", FORM).body(form_body(form)).send().await.unwrap()
+        }
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded";
+
+    fn form_body(form: &[(&str, &str)]) -> String {
+        form.iter().map(|(k, v)| format!("{}={}", views::urlenc(k), views::urlenc(v))).collect::<Vec<_>>().join("&")
+    }
+
+    fn location(r: &reqwest::Response) -> &str {
+        r.headers().get("location").map_or("", |v| v.to_str().unwrap())
+    }
+
+    /// "foodpal_session=<token>" from a sign-in answer.
+    fn session(r: &reqwest::Response) -> String {
+        let set = r.headers().get("set-cookie").expect("a session cookie").to_str().unwrap();
+        set.split(';').next().unwrap().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accounts_end_to_end() {
+        let tmp = TempDir::new();
+        let (base, code) = start_app(&tmp).await;
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let c = Client { base, http };
+
+        // Before setup everything leads to the setup page, and every answer carries the strict headers.
+        let r = c.get("/", "").await;
+        assert_eq!((r.status().as_u16(), location(&r)), (303, "/setup"));
+        assert!(r.headers()["content-security-policy"].to_str().unwrap().contains("script-src 'self'"));
+        assert_eq!(r.headers()["x-frame-options"], "DENY");
+        assert_eq!(c.get("/login", "").await.status(), 303);
+        assert_eq!(c.get("/api/ingredients?q=a", "").await.status(), 401);
+        assert_eq!(c.get("/setup", "").await.status(), 200);
+        let admin = [("code", code.as_str()), ("username", "ann"), ("password", "correct horse"), ("confirm", "correct horse")];
+        let mut wrong = admin;
+        wrong[0].1 = "AAAA-AAAA-AAAA";
+        assert_eq!(c.post("/setup", "", &wrong).await.status(), 403);
+        let mut short = admin;
+        (short[2].1, short[3].1) = ("short", "short");
+        assert_eq!(c.post("/setup", "", &short).await.status(), 400);
+        let r = c.post("/setup", "", &admin).await;
+        assert_eq!((r.status().as_u16(), location(&r)), (303, "/"));
+        let ann = session(&r);
+        assert!(r.headers()["set-cookie"].to_str().unwrap().contains("HttpOnly; SameSite=Lax"));
+
+        // Setup is over; pages now need a session.
+        assert_eq!(location(&c.post("/setup", "", &admin).await), "/login");
+        let r = c.get("/?folder=1", "").await;
+        assert_eq!((r.status().as_u16(), location(&r)), (303, "/login?next=%2F%3Ffolder%3D1"));
+        assert_eq!(c.get("/", "foodpal_session=00").await.status(), 303);
+        let page = c.get("/", &ann).await;
+        assert_eq!(page.status(), 200);
+        assert!(page.text().await.unwrap().contains(">ann<"), "the sidebar names who is signed in");
+
+        // Odd input gets an answer, never a server error: very long searches, non-ASCII return paths.
+        let long = "a".repeat(49_999);
+        assert_eq!(c.get(&format!("/?q={long}"), &ann).await.status(), 200);
+        assert_eq!(c.get(&format!("/ingredients?q={}", "_".repeat(25_000)), &ann).await.status(), 200, "escaping doubles each _");
+        assert_eq!(c.get(&format!("/api/ingredients?q={long}"), &ann).await.status(), 200);
+        assert_eq!(c.get(&format!("/api/lookup?q={}", "a+".repeat(24_000)), &ann).await.status(), 200);
+        let r = c.get("/login?next=/%C3%A9", &ann).await;
+        assert_eq!((r.status().as_u16(), location(&r)), (303, "/"));
+        let r = c.post("/settings/appearance", &ann, &[("theme", "dark"), ("back", "/\u{e9}")]).await;
+        assert_eq!((r.status().as_u16(), location(&r)), (303, "/settings"));
+
+        // Error pages for signed-out visitors show no data (folder names are data).
+        assert_eq!(c.post("/folders", &ann, &[("name", "Secret stash")]).await.status(), 303);
+        assert!(c.get("/", &ann).await.text().await.unwrap().contains("Secret stash"));
+        let missing = c.get("/assets/nope", "").await;
+        assert_eq!(missing.status(), 404);
+        assert!(!missing.text().await.unwrap().contains("Secret stash"));
+        let odd = c.http.post(format!("{}/login", c.base)).header("content-type", "text/plain").body("x").send().await.unwrap();
+        assert!(odd.status().is_client_error());
+        assert!(!odd.text().await.unwrap().contains("Secret stash"));
+
+        // The admin adds Bob, who signs in but cannot manage people or download backups.
+        let r = c.post("/settings/people", &ann, &[("username", "bob"), ("password", "bob's password")]).await;
+        assert_eq!(location(&r), "/settings?ok=added#people");
+        assert_eq!(c.post("/settings/people", &ann, &[("username", "BOB"), ("password", "12345678")]).await.status(), 400, "taken");
+        assert_eq!(c.post("/settings/people", &ann, &[("username", "x y"), ("password", "12345678")]).await.status(), 400);
+        assert_eq!(c.post("/login", "", &[("username", "bob"), ("password", "wrong password")]).await.status(), 403);
+        assert_eq!(c.post("/login", "", &[("username", "nobody"), ("password", "wrong password")]).await.status(), 403);
+        let r = c.post("/login", "", &[("username", "Bob"), ("password", "bob's password"), ("next", "/shopping")]).await;
+        assert_eq!((r.status().as_u16(), location(&r)), (303, "/shopping"));
+        let bob = session(&r);
+        assert_ne!(bob, ann);
+        assert_eq!(c.get("/settings/backup", &bob).await.status(), 403);
+        assert_eq!(c.post("/settings/people", &bob, &[("username", "eve"), ("password", "12345678"), ("admin", "1")]).await.status(), 403);
+        assert_eq!(c.post("/settings/people/1/delete", &bob, &[]).await.status(), 403);
+        assert_eq!(c.post("/settings/people/1/password", &bob, &[("password", "taken over")]).await.status(), 403);
+        let settings = c.get("/settings", &bob).await.text().await.unwrap();
+        assert!(!settings.contains("Add a person") && !settings.contains("Download backup"));
+        assert_eq!(c.get("/settings/backup", &ann).await.status(), 200);
+
+        // Cross-site forms are refused even with a valid session.
+        let forged = c.http.post(format!("{}/folders", c.base)).header("cookie", &ann).header("sec-fetch-site", "cross-site").header("content-type", FORM).body("name=x").send().await.unwrap();
+        assert_eq!(forged.status(), 403);
+        let forged = c.http.post(format!("{}/folders", c.base)).header("cookie", &ann).header("origin", "http://evil.example").header("content-type", FORM).body("name=x").send().await.unwrap();
+        assert_eq!(forged.status(), 403);
+
+        // Bob changes his password: his other session ends, this one stays.
+        let other = session(&c.post("/login", "", &[("username", "bob"), ("password", "bob's password")]).await);
+        let r = c.post("/settings/password", &bob, &[("current", "wrong"), ("password", "new password"), ("confirm", "new password")]).await;
+        assert_eq!(r.status(), 400);
+        let r = c.post("/settings/password", &bob, &[("current", "bob's password"), ("password", "new password"), ("confirm", "new password")]).await;
+        assert_eq!(location(&r), "/settings?ok=password#account");
+        assert_eq!(c.get("/", &bob).await.status(), 200);
+        assert_eq!(c.get("/", &other).await.status(), 303);
+
+        // Ann cannot remove herself; removing Bob signs him out.
+        assert_eq!(c.post("/settings/people/1/delete", &ann, &[]).await.status(), 400);
+        assert_eq!(location(&c.post("/settings/people/2/delete", &ann, &[]).await), "/settings?ok=removed#people");
+        assert_eq!(c.get("/", &bob).await.status(), 303);
+
+        // Signing out ends the session on the server, not only in the browser.
+        assert_eq!(location(&c.post("/logout", &ann, &[]).await), "/login");
+        assert_eq!(c.get("/", &ann).await.status(), 303);
     }
 }

@@ -133,8 +133,25 @@ pub struct RecipeInput {
 
 pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
+    keep_private(path);
     init(&c)?;
     Ok(c)
+}
+
+/// The file holds password hashes: only its owner may read it. Tightens a file that others can read (made with the
+/// usual umask, or by an older version); a failure (say, a file owned by someone else) leaves it as it is.
+fn keep_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(meta.permissions().mode() & 0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 pub fn init(c: &Connection) -> Result<()> {
@@ -189,7 +206,26 @@ pub fn init(c: &Connection) -> Result<()> {
              checked INTEGER NOT NULL DEFAULT 0,
              position INTEGER NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS account (
+             id INTEGER PRIMARY KEY,
+             username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+             password_hash TEXT NOT NULL,
+             admin INTEGER NOT NULL DEFAULT 0,
+             created TEXT NOT NULL DEFAULT (datetime('now'))
+         );
+         CREATE TABLE IF NOT EXISTS session (
+             token_hash TEXT PRIMARY KEY,
+             account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+             expires INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS session_account ON session(account_id);
+         CREATE TABLE IF NOT EXISTS account_setting (
+             account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+             key TEXT NOT NULL,
+             value TEXT NOT NULL,
+             PRIMARY KEY (account_id, key)
+         );",
     )?;
     // Databases from before a column existed keep their old table (CREATE IF NOT EXISTS), so add what is missing.
     // Allergens, then folders: recipes from before they existed are unfiled (folder_id NULL).
@@ -275,7 +311,11 @@ pub fn is_constraint(e: &rusqlite::Error) -> bool {
 }
 
 /// `%q%` pattern for LIKE ... ESCAPE '\' with wildcards in `q` neutralised.
+/// Searches use at most this many characters: SQLite refuses very long LIKE patterns ("pattern too complex").
+pub const SEARCH_MAX: usize = 200;
+
 fn like(q: &str) -> String {
+    let q: String = q.chars().take(SEARCH_MAX).collect();
     let q = q
         .replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -808,6 +848,8 @@ pub fn counts(c: &Connection) -> Result<Counts> {
     )
 }
 
+// Shared settings are only written by versions from before accounts (and tests); they are read through `account_setting`.
+#[cfg(test)]
 pub fn setting(c: &Connection, key: &str) -> Result<Option<String>> {
     c.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| {
         r.get(0)
@@ -815,10 +857,29 @@ pub fn setting(c: &Connection, key: &str) -> Result<Option<String>> {
     .optional()
 }
 
+#[cfg(test)]
 pub fn set_setting(c: &Connection, key: &str, value: &str) -> Result<()> {
     c.execute(
         "INSERT OR REPLACE INTO setting (key, value) VALUES (?1, ?2)",
         [key, value],
+    )?;
+    Ok(())
+}
+
+/// One person's setting, else the shared one (what everybody had before there were accounts). `None`: the shared one.
+pub fn account_setting(c: &Connection, account: Option<i64>, key: &str) -> Result<Option<String>> {
+    c.query_row(
+        "SELECT COALESCE((SELECT value FROM account_setting WHERE account_id = ?1 AND key = ?2),
+                         (SELECT value FROM setting WHERE key = ?2))",
+        params![account, key],
+        |r| r.get(0),
+    )
+}
+
+pub fn set_account_setting(c: &Connection, account: i64, key: &str, value: &str) -> Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO account_setting (account_id, key, value) VALUES (?1, ?2, ?3)",
+        params![account, key, value],
     )?;
     Ok(())
 }
@@ -1631,6 +1692,21 @@ mod tests {
         assert_eq!(shopping_items(&c).unwrap().len(), 1);
         clear_shopping(&c, false).unwrap();
         assert!(shopping_items(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn database_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("foodpal-perm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.db");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(open(&path).unwrap());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

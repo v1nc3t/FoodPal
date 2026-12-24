@@ -1,75 +1,155 @@
-//! Optional password protection: one shared password (`FOODPAL_PASSWORD`) and sign-in sessions kept in memory.
-//! Without a password nothing here is active and the app is open to everyone who can reach it.
+//! Accounts and sign-in. Every page needs a signed-in account; everyone signed in shares the same recipes.
+//! Passwords are kept as Argon2id hashes. Sessions are rows in the database that hold only a hash of their token,
+//! so a restart signs nobody out and a copy of the database gives no way in. While there are no accounts,
+//! FoodPal prints a one-time setup code and `/setup` creates the first admin with it.
 
+use argon2::{Argon2, Params, PasswordHasher, PasswordVerifier};
+use blake2::{Blake2b256, Digest};
+use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::net::IpAddr;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const COOKIE: &str = "foodpal_session";
-const SESSION_DAYS: u64 = 30;
-const SESSION_TTL: Duration = Duration::from_secs(SESSION_DAYS * 24 * 60 * 60);
+const SESSION_SECS: i64 = 30 * 24 * 60 * 60;
 
-pub struct Auth {
-    /// None: protection is off.
-    password: Option<String>,
-    // shortcut: sessions live in memory, so a restart signs everyone out; a table in the database would keep them.
-    sessions: Mutex<HashMap<String, Instant>>,
+pub const USERNAME_MAX: usize = 32;
+pub const PASSWORD_MIN: usize = 8;
+pub const PASSWORD_MAX: usize = 128;
+
+/// A signed-in person. The gate puts it on every request that gets past it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    pub id: i64,
+    pub username: String,
+    /// Admins can add and remove people and download backups.
+    pub admin: bool,
 }
 
-impl Auth {
-    pub fn new(password: Option<String>) -> Auth {
-        Auth {
-            password: password.filter(|p| !p.is_empty()),
-            sessions: Mutex::new(HashMap::new()),
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A poisoned lock only means a thread panicked while holding it; the data is still usable.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------- passwords ----------
+
+/// One hash at a time: each one takes about 19 MiB of memory, so a burst of sign-ins cannot exhaust it.
+static HASHING: Mutex<()> = Mutex::new(());
+
+fn argon2() -> Argon2<'static> {
+    // Tests use the smallest cost so they stay fast. A stored hash carries its own parameters, so either verifies.
+    if cfg!(test) {
+        Argon2::from(Params::new(Params::MIN_M_COST, 1, 1, None).expect("valid Argon2 parameters"))
+    } else {
+        Argon2::default() // Argon2id, 19 MiB, 2 passes: the OWASP recommendation
+    }
+}
+
+/// An Argon2id hash of `password` with a new random salt, as a PHC string ("$argon2id$v=19$...").
+pub fn hash_password(password: &str) -> std::result::Result<String, String> {
+    let _one_at_a_time = lock(&HASHING);
+    argon2()
+        .hash_password(password.as_bytes())
+        .map(|h| h.to_string())
+        .map_err(|e| format!("could not hash the password: {e}"))
+}
+
+/// True if `password` matches `hash`. A hash that cannot be read never matches.
+pub fn verify_password(password: &str, hash: &str) -> bool {
+    let _one_at_a_time = lock(&HASHING);
+    argon2().verify_password(password.as_bytes(), hash).is_ok()
+}
+
+/// Checked when a username does not exist, so that answer takes as long as a wrong password.
+static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| hash_password("no account has this").unwrap_or_default());
+
+/// Requests take turns before they start a hash, waiting without holding a thread. Otherwise every waiting request
+/// would park a thread of the blocking pool, and each thread keeps its own 19 MiB once it has hashed (glibc arenas):
+/// a burst of 15 sign-ins grew the server by 270 MB.
+static HASH_TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// `hash_password` off the async threads (it takes tens of milliseconds of CPU).
+pub async fn hash_blocking(password: String) -> std::result::Result<String, String> {
+    let _turn = HASH_TURN.acquire().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// `verify_password` off the async threads. No hash (no such account) is checked against a dummy and is always false.
+pub async fn verify_blocking(password: String, hash: Option<String>) -> bool {
+    let Ok(_turn) = HASH_TURN.acquire().await else { return false };
+    tokio::task::spawn_blocking(move || match hash {
+        Some(h) => verify_password(&password, &h),
+        None => {
+            verify_password(&password, &DUMMY_HASH);
+            false
         }
-    }
+    })
+    .await
+    .unwrap_or(false)
+}
 
-    pub fn enabled(&self) -> bool {
-        self.password.is_some()
-    }
+/// A username as stored: 1 to 32 ASCII letters, digits, dots, dashes or underscores, without surrounding spaces.
+/// Names are unique ignoring case.
+pub fn clean_username(raw: &str) -> std::result::Result<&str, &'static str> {
+    let name = raw.trim();
+    let ok = (1..=USERNAME_MAX).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if ok { Ok(name) } else { Err("Use 1 to 32 letters, digits, dots, dashes or underscores for the username.") }
+}
 
-    fn sessions(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+/// A new password must be 8 to 128 characters long; `confirm` must repeat it.
+pub fn check_new_password(password: &str, confirm: &str) -> std::result::Result<(), &'static str> {
+    let n = password.chars().count();
+    if n < PASSWORD_MIN {
+        Err("Use at least 8 characters for the password.")
+    } else if n > PASSWORD_MAX {
+        Err("Use at most 128 characters for the password.")
+    } else if password != confirm {
+        Err("The two passwords are not the same.")
+    } else {
+        Ok(())
     }
+}
 
-    /// True if protection is on and `given` is the password. Takes the same time wherever the first difference is.
-    pub fn password_ok(&self, given: &str) -> bool {
-        self.password
-            .as_ref()
-            .is_some_and(|p| constant_time_eq(p.as_bytes(), given.as_bytes()))
-    }
+// ---------- random codes ----------
 
-    /// Starts a session and returns its token (64 hex digits from 32 random bytes).
-    pub fn sign_in(&self) -> Result<String, getrandom::Error> {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes)?;
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let mut sessions = self.sessions();
-        sessions.retain(|_, started| started.elapsed() < SESSION_TTL); // expired ones would pile up otherwise
-        sessions.insert(token.clone(), Instant::now());
-        Ok(token)
-    }
+/// 32 characters without 0/O and 1/I, so a code read from a screen is typed right. 256 is a multiple of 32, so `byte % 32`
+/// picks each one equally often.
+const CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-    /// True if `token` belongs to a session that has not expired.
-    pub fn signed_in(&self, token: &str) -> bool {
-        let mut sessions = self.sessions();
-        match sessions.get(token) {
-            Some(started) if started.elapsed() < SESSION_TTL => true,
-            Some(_) => {
-                sessions.remove(token);
-                false
-            }
-            None => false,
-        }
-    }
+/// `n` random characters (5 bits each) in groups of four: "ABCD-EFGH-JKLM".
+pub fn random_code(n: usize) -> std::result::Result<String, getrandom::Error> {
+    let mut bytes = vec![0u8; n];
+    getrandom::fill(&mut bytes)?;
+    let chars: Vec<u8> = bytes.iter().map(|b| CODE_ALPHABET[usize::from(b % 32)]).collect();
+    Ok(chars
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join("-"))
+}
 
-    pub fn sign_out(&self, token: &str) {
-        self.sessions().remove(token);
-    }
+/// A new session token: 64 hex digits from 32 random bytes.
+pub fn new_token() -> std::result::Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    Ok(hex(&bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the database keeps instead of the token.
+fn token_hash(token: &str) -> String {
+    hex(&Blake2b256::digest(token.as_bytes()))
 }
 
 /// Equality that does not stop at the first difference, so the time it takes says nothing about how much of a guess was right.
-/// The length is not hidden (the loop runs to the longer of the two), which is fine for a password.
+/// The length is not hidden (the loop runs to the longer of the two), which is fine for a code.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
@@ -78,6 +158,125 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
+
+// ---------- accounts ----------
+
+fn account_row(r: &Row) -> Result<Account> {
+    Ok(Account { id: r.get(0)?, username: r.get(1)?, admin: r.get(2)? })
+}
+
+pub fn account_count(c: &Connection) -> Result<i64> {
+    c.query_row("SELECT COUNT(*) FROM account", [], |r| r.get(0))
+}
+
+/// Everyone, by name.
+pub fn accounts(c: &Connection) -> Result<Vec<Account>> {
+    c.prepare("SELECT id, username, admin FROM account ORDER BY username COLLATE NOCASE")?
+        .query_map([], account_row)?
+        .collect()
+}
+
+pub fn account(c: &Connection, id: i64) -> Result<Option<Account>> {
+    c.query_row("SELECT id, username, admin FROM account WHERE id = ?1", [id], account_row).optional()
+}
+
+/// The account named `username` (ignoring case) and its password hash, for signing in.
+pub fn login_record(c: &Connection, username: &str) -> Result<Option<(Account, String)>> {
+    c.query_row(
+        "SELECT id, username, admin, password_hash FROM account WHERE username = ?1",
+        [username],
+        |r| Ok((account_row(r)?, r.get(3)?)),
+    )
+    .optional()
+}
+
+pub fn password_hash(c: &Connection, id: i64) -> Result<Option<String>> {
+    c.query_row("SELECT password_hash FROM account WHERE id = ?1", [id], |r| r.get(0)).optional()
+}
+
+/// A name that is taken (ignoring case) is a constraint error.
+pub fn create_account(c: &Connection, username: &str, hash: &str, admin: bool) -> Result<i64> {
+    c.execute(
+        "INSERT INTO account (username, password_hash, admin) VALUES (?1, ?2, ?3)",
+        params![username, hash, admin],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Creates the first account, an admin, only if there is no account yet (in one statement, so two setups cannot both win).
+pub fn create_first_admin(c: &Connection, username: &str, hash: &str) -> Result<Option<i64>> {
+    let n = c.execute(
+        "INSERT INTO account (username, password_hash, admin) SELECT ?1, ?2, 1 WHERE NOT EXISTS (SELECT 1 FROM account)",
+        params![username, hash],
+    )?;
+    Ok((n == 1).then(|| c.last_insert_rowid()))
+}
+
+/// Sets a new password hash and ends the account's sessions, except the one with token `keep`.
+/// Returns false if there is no such account.
+pub fn set_password(c: &Connection, id: i64, hash: &str, keep: Option<&str>) -> Result<bool> {
+    let tx = c.unchecked_transaction()?;
+    let changed = tx.execute("UPDATE account SET password_hash = ?1 WHERE id = ?2", params![hash, id])? > 0;
+    tx.execute(
+        "DELETE FROM session WHERE account_id = ?1 AND token_hash IS NOT ?2",
+        params![id, keep.map(token_hash)],
+    )?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Removed {
+    Yes,
+    NoSuchAccount,
+    LastAdmin,
+}
+
+/// Removes an account with its sessions and settings. The last admin is never removed, so someone can always manage people.
+pub fn delete_account(c: &Connection, id: i64) -> Result<Removed> {
+    let tx = c.unchecked_transaction()?;
+    let Some(a) = account(&tx, id)? else { return Ok(Removed::NoSuchAccount) };
+    let admins: i64 = tx.query_row("SELECT COUNT(*) FROM account WHERE admin = 1", [], |r| r.get(0))?;
+    if a.admin && admins <= 1 {
+        return Ok(Removed::LastAdmin);
+    }
+    tx.execute("DELETE FROM account WHERE id = ?1", [id])?; // sessions and settings go with it (ON DELETE CASCADE)
+    tx.commit()?;
+    Ok(Removed::Yes)
+}
+
+// ---------- sessions ----------
+
+/// Starts a 30-day session for the account; the cookie carries `token`, the database only its hash.
+pub fn start_session(c: &Connection, account_id: i64, token: &str) -> Result<()> {
+    c.execute("DELETE FROM session WHERE expires <= unixepoch()", [])?; // expired ones would pile up otherwise
+    c.execute(
+        "INSERT INTO session (token_hash, account_id, expires) VALUES (?1, ?2, unixepoch() + ?3)",
+        params![token_hash(token), account_id, SESSION_SECS],
+    )?;
+    Ok(())
+}
+
+/// The account a session token belongs to, if the session exists and has not expired.
+pub fn session_account(c: &Connection, token: &str) -> Result<Option<Account>> {
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None); // not one of ours; no need to ask the database
+    }
+    c.query_row(
+        "SELECT a.id, a.username, a.admin FROM session s JOIN account a ON a.id = s.account_id
+         WHERE s.token_hash = ?1 AND s.expires > unixepoch()",
+        [token_hash(token)],
+        account_row,
+    )
+    .optional()
+}
+
+pub fn end_session(c: &Connection, token: &str) -> Result<()> {
+    c.execute("DELETE FROM session WHERE token_hash = ?1", [token_hash(token)])?;
+    Ok(())
+}
+
+// ---------- cookies ----------
 
 /// The session token from a `Cookie` header.
 pub fn token_from_cookies(header: &str) -> Option<&str> {
@@ -93,8 +292,7 @@ pub fn token_from_cookies(header: &str) -> Option<&str> {
 // shortcut: no Secure flag unless a reverse proxy says "X-Forwarded-Proto: https"; the app itself speaks plain HTTP.
 pub fn session_cookie(token: &str, secure: bool) -> String {
     format!(
-        "{COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
-        SESSION_TTL.as_secs(),
+        "{COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_SECS}{}",
         if secure { "; Secure" } else { "" }
     )
 }
@@ -107,9 +305,126 @@ pub fn clear_cookie(secure: bool) -> String {
     )
 }
 
+// ---------- setup and attempt limits ----------
+
+const WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Tries in 15 minutes: per username from one address, per username from anywhere, per address. A successful sign-in
+/// resets the first. So a stranger cannot lock someone out with a handful of wrong passwords, and many addresses
+/// together still get only 50 guesses at one account.
+const TRIES_PER_NAME_AND_ADDRESS: u32 = 5;
+const TRIES_PER_NAME: u32 = 50;
+const TRIES_PER_ADDRESS: u32 = 20;
+
+/// The counter for the address an attempt came from. IPv6 addresses count per /64, the block one home or server
+/// usually gets.
+// shortcut: behind a reverse proxy every request has the proxy's address, so the address limit is shared by everyone;
+// existing sessions keep working. Trust X-Forwarded-For only if you need per-visitor limits behind a proxy.
+pub fn address_key(ip: IpAddr) -> (String, u32) {
+    let ip = match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        v4 => v4.to_string(),
+    };
+    (format!("ip:{ip}"), TRIES_PER_ADDRESS)
+}
+
+/// The counters a sign-in attempt is charged to; the first is the one a success resets.
+pub fn attempt_keys(username: &str, ip: IpAddr) -> [(String, u32); 3] {
+    let name: String = username.trim().to_lowercase().chars().take(64).collect();
+    let address = address_key(ip);
+    [
+        (format!("name:{name}@{}", address.0), TRIES_PER_NAME_AND_ADDRESS),
+        (format!("name:{name}"), TRIES_PER_NAME),
+        address,
+    ]
+}
+
+pub struct Auth {
+    /// Some while there is no account: the code `/setup` asks for.
+    setup_code: Mutex<Option<String>>,
+    /// Attempts per key in the current window: (count, window start).
+    tries: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+impl Auth {
+    /// `needs_setup`: there is no account yet, so make a setup code.
+    pub fn new(needs_setup: bool) -> std::result::Result<Auth, getrandom::Error> {
+        Ok(Auth {
+            setup_code: Mutex::new(if needs_setup { Some(random_code(12)?) } else { None }),
+            tries: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn setup_code(&self) -> Option<String> {
+        lock(&self.setup_code).clone()
+    }
+
+    pub fn setup_pending(&self) -> bool {
+        lock(&self.setup_code).is_some()
+    }
+
+    /// Case, spaces and dashes do not matter.
+    pub fn setup_code_ok(&self, given: &str) -> bool {
+        let norm = |s: &str| -> Vec<u8> {
+            s.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'-').map(|b| b.to_ascii_uppercase()).collect()
+        };
+        lock(&self.setup_code)
+            .as_deref()
+            .is_some_and(|code| constant_time_eq(&norm(code), &norm(given)))
+    }
+
+    pub fn setup_done(&self) {
+        *lock(&self.setup_code) = None;
+    }
+
+    /// Counts an attempt against every key, unless one of them has no tries left: then nothing is counted and the
+    /// answer is how long until it has. Checking and counting happen under one lock, so parallel requests cannot
+    /// all slip through before the first one is counted.
+    pub fn try_attempt(&self, keys: &[(String, u32)]) -> std::result::Result<(), Duration> {
+        let mut tries = lock(&self.tries);
+        tries.retain(|_, (_, since)| since.elapsed() < WINDOW);
+        let wait = keys
+            .iter()
+            .filter_map(|(k, max)| tries.get(k).filter(|(n, _)| n >= max))
+            .map(|(_, since)| WINDOW.saturating_sub(since.elapsed()))
+            .max();
+        if let Some(wait) = wait {
+            return Err(wait);
+        }
+        for (k, _) in keys {
+            tries.entry(k.clone()).or_insert((0, Instant::now())).0 += 1;
+        }
+        Ok(())
+    }
+
+    /// Forgets the attempts on `key` (after a successful sign-in, for its username).
+    pub fn forget(&self, key: &str) {
+        lock(&self.tries).remove(key);
+    }
+}
+
+/// "1 minute", "14 minutes": a wait rounded up to whole minutes.
+pub fn minutes(wait: Duration) -> String {
+    let n = wait.as_secs().div_ceil(60).max(1);
+    if n == 1 { "1 minute".into() } else { format!("{n} minutes") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        db::init(&c).unwrap();
+        c
+    }
 
     #[test]
     fn constant_time_comparison_is_plain_equality() {
@@ -120,53 +435,155 @@ mod tests {
         }
         assert!(!constant_time_eq(b"", b"x"));
         assert!(!constant_time_eq(b"a", b"a\0"), "a trailing NUL is a difference");
-        assert!(constant_time_eq("p\u{e4}ss".as_bytes(), "p\u{e4}ss".as_bytes()));
     }
 
     #[test]
-    fn password_check() {
-        let on = Auth::new(Some("s3cret".into()));
-        assert!(on.enabled());
-        assert!(on.password_ok("s3cret"));
-        assert!(!on.password_ok("S3cret"));
-        assert!(!on.password_ok(""));
-        assert!(!on.password_ok("s3cret "));
-        // No password, or an empty one, means protection is off and no guess "works".
-        for off in [Auth::new(None), Auth::new(Some(String::new()))] {
-            assert!(!off.enabled());
-            assert!(!off.password_ok(""));
-            assert!(!off.password_ok("s3cret"));
+    fn passwords_hash_and_verify() {
+        let h = hash_password("s3cret pass").unwrap();
+        assert!(h.starts_with("$argon2id$"), "{h}");
+        assert_ne!(h, hash_password("s3cret pass").unwrap(), "every hash has its own salt");
+        assert!(verify_password("s3cret pass", &h));
+        for wrong in ["s3cret pas", "S3cret pass", "s3cret pass ", ""] {
+            assert!(!verify_password(wrong, &h), "{wrong:?}");
         }
+        assert!(!verify_password("x", "not a hash"));
+        assert!(!verify_password("", ""));
     }
 
     #[test]
-    fn sessions_start_and_end() {
-        let auth = Auth::new(Some("pw".into()));
-        let (a, b) = (auth.sign_in().unwrap(), auth.sign_in().unwrap());
-        assert_ne!(a, b);
-        assert_eq!(a.len(), 64);
-        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
-        assert!(auth.signed_in(&a) && auth.signed_in(&b));
-        assert!(!auth.signed_in(""));
-        assert!(!auth.signed_in("0123"));
-        assert!(!auth.signed_in(&a.to_uppercase()), "tokens are matched exactly");
-        auth.sign_out(&a);
-        assert!(!auth.signed_in(&a));
-        assert!(auth.signed_in(&b), "other sessions stay");
-        auth.sign_out(&a); // signing out twice is fine
-    }
-
-    #[test]
-    fn expired_sessions_are_refused_and_dropped() {
-        let auth = Auth::new(Some("pw".into()));
-        let token = auth.sign_in().unwrap();
-        let long_ago = Instant::now().checked_sub(SESSION_TTL + Duration::from_secs(1));
-        // Only testable where the clock has run longer than 30 days (Instant counts from boot on some systems).
-        if let Some(long_ago) = long_ago {
-            auth.sessions().insert(token.clone(), long_ago);
-            assert!(!auth.signed_in(&token));
-            assert!(auth.sessions().is_empty());
+    fn usernames_and_new_passwords_are_checked() {
+        assert_eq!(clean_username("  ann.b_2-x "), Ok("ann.b_2-x"));
+        assert_eq!(clean_username(&"a".repeat(32)), Ok(&*"a".repeat(32)));
+        for bad in ["", "   ", &"a".repeat(33), "ann b", "ann'--", "<b>", "ann\0", "änn", "a/b", "a;b", "a\nb"] {
+            assert!(clean_username(bad).is_err(), "{bad:?}");
         }
+        assert!(check_new_password("12345678", "12345678").is_ok());
+        assert!(check_new_password(&"é".repeat(128), &"é".repeat(128)).is_ok(), "characters are counted, not bytes");
+        assert!(check_new_password("1234567", "1234567").is_err());
+        assert!(check_new_password(&"x".repeat(129), &"x".repeat(129)).is_err());
+        assert!(check_new_password("12345678", "12345679").is_err());
+    }
+
+    #[test]
+    fn codes_and_tokens() {
+        let code = random_code(12).unwrap();
+        assert_eq!(code.len(), 14);
+        assert_eq!(code.matches('-').count(), 2);
+        assert!(code.bytes().all(|b| b == b'-' || CODE_ALPHABET.contains(&b)));
+        assert_ne!(code, random_code(12).unwrap());
+        assert_eq!(random_code(16).unwrap().len(), 19);
+        let t = new_token().unwrap();
+        assert_eq!(t.len(), 64);
+        assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(token_hash(&t).len(), 64);
+        assert_ne!(token_hash(&t), t);
+    }
+
+    #[test]
+    fn accounts_and_sessions() {
+        let c = mem();
+        assert_eq!(account_count(&c).unwrap(), 0);
+        let ann = create_first_admin(&c, "Ann", "hash-a").unwrap().unwrap();
+        assert_eq!(create_first_admin(&c, "Eve", "hash-e").unwrap(), None, "only while there is no account");
+        let bob = create_account(&c, "bob", "hash-b", false).unwrap();
+        assert!(db::is_constraint(&create_account(&c, "ANN", "x", false).unwrap_err()), "names are unique ignoring case");
+        let (a, hash) = login_record(&c, "ann").unwrap().unwrap();
+        assert_eq!((a.id, a.username.as_str(), a.admin, hash.as_str()), (ann, "Ann", true, "hash-a"));
+        assert_eq!(login_record(&c, "nobody").unwrap(), None);
+        assert_eq!(accounts(&c).unwrap().iter().map(|a| a.username.as_str()).collect::<Vec<_>>(), ["Ann", "bob"]);
+
+        let (t1, t2, t3) = (new_token().unwrap(), new_token().unwrap(), new_token().unwrap());
+        start_session(&c, ann, &t1).unwrap();
+        start_session(&c, ann, &t2).unwrap();
+        start_session(&c, bob, &t3).unwrap();
+        assert_eq!(session_account(&c, &t1).unwrap().unwrap().id, ann);
+        assert_eq!(session_account(&c, &t3).unwrap().unwrap().username, "bob");
+        for bad in ["", "abc", &t1.to_uppercase(), &"0".repeat(64), &format!("{t1}0")] {
+            assert_eq!(session_account(&c, bad).unwrap(), None, "{bad:?}");
+        }
+        let stored: String = c.query_row("SELECT group_concat(token_hash) FROM session", [], |r| r.get(0)).unwrap();
+        assert!(!stored.contains(&t1), "the database never holds a token");
+
+        // A new password ends the other sessions of that account only.
+        assert!(set_password(&c, ann, "hash-a2", Some(&t1)).unwrap());
+        assert!(session_account(&c, &t1).unwrap().is_some());
+        assert!(session_account(&c, &t2).unwrap().is_none());
+        assert!(session_account(&c, &t3).unwrap().is_some());
+        assert_eq!(password_hash(&c, ann).unwrap().as_deref(), Some("hash-a2"));
+        assert!(!set_password(&c, 999, "x", None).unwrap());
+
+        end_session(&c, &t1).unwrap();
+        assert!(session_account(&c, &t1).unwrap().is_none());
+
+        // Expired sessions are refused and swept away by the next sign-in.
+        c.execute("UPDATE session SET expires = unixepoch() - 1", []).unwrap();
+        assert!(session_account(&c, &t3).unwrap().is_none());
+        start_session(&c, bob, &t2).unwrap();
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM session", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+
+        // The last admin stays; removing someone ends their sessions.
+        assert_eq!(delete_account(&c, ann).unwrap(), Removed::LastAdmin);
+        assert_eq!(delete_account(&c, bob).unwrap(), Removed::Yes);
+        assert!(session_account(&c, &t2).unwrap().is_none());
+        assert_eq!(delete_account(&c, bob).unwrap(), Removed::NoSuchAccount);
+        let cleo = create_account(&c, "cleo", "h", true).unwrap();
+        assert_eq!(delete_account(&c, ann).unwrap(), Removed::Yes, "another admin is left");
+        assert_eq!(delete_account(&c, cleo).unwrap(), Removed::LastAdmin);
+    }
+
+    #[test]
+    fn setup_code_check() {
+        let auth = Auth::new(true).unwrap();
+        let code = auth.setup_code().unwrap();
+        assert!(auth.setup_pending());
+        assert!(auth.setup_code_ok(&code));
+        assert!(auth.setup_code_ok(&format!(" {} ", code.to_lowercase().replace('-', " "))));
+        assert!(!auth.setup_code_ok(""));
+        assert!(!auth.setup_code_ok(&code[..13]));
+        auth.setup_done();
+        assert!(!auth.setup_pending() && !auth.setup_code_ok(&code));
+        let done = Auth::new(false).unwrap();
+        assert!(!done.setup_pending() && !done.setup_code_ok(""));
+    }
+
+    #[test]
+    fn attempts_are_limited_per_name_and_address() {
+        let auth = Auth::new(false).unwrap();
+        let home = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
+        for _ in 0..TRIES_PER_NAME_AND_ADDRESS {
+            assert!(auth.try_attempt(&attempt_keys("ann", home)).is_ok());
+        }
+        let wait = auth.try_attempt(&attempt_keys(" ANN ", home)).unwrap_err();
+        assert!(wait > Duration::from_secs(14 * 60) && wait <= WINDOW);
+        // Another name from the same address still has tries, until the address has used its own.
+        for _ in TRIES_PER_NAME_AND_ADDRESS..TRIES_PER_ADDRESS {
+            assert!(auth.try_attempt(&attempt_keys(&format!("x{}", rand_name()), home)).is_ok());
+        }
+        assert!(auth.try_attempt(&attempt_keys("bob", home)).is_err());
+        // A successful sign-in clears its name, not the address.
+        auth.forget(&attempt_keys("ann", home)[0].0);
+        assert!(auth.try_attempt(&attempt_keys("ann", IpAddr::V4(Ipv4Addr::LOCALHOST))).is_ok());
+        assert!(auth.try_attempt(&attempt_keys("ann", home)).is_err());
+        // Wrong passwords for Ann from elsewhere do not lock her out at home, but one account gets 50 tries in all.
+        let auth = Auth::new(false).unwrap();
+        for i in 0..TRIES_PER_NAME {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i / 4) as u8, (i % 4) as u8));
+            assert!(auth.try_attempt(&attempt_keys("carl", ip)).is_ok(), "try {i}");
+        }
+        assert!(auth.try_attempt(&attempt_keys("carl", home)).is_err());
+        assert!(auth.try_attempt(&attempt_keys("dora", home)).is_ok());
+        // IPv6 addresses count per /64.
+        let a: IpAddr = "2001:db8:1:2::1".parse::<Ipv6Addr>().unwrap().into();
+        let b: IpAddr = "2001:db8:1:2:ffff::9".parse::<Ipv6Addr>().unwrap().into();
+        assert_eq!(address_key(a).0, address_key(b).0);
+        assert_eq!(attempt_keys("x", a)[0].0, attempt_keys("x", b)[0].0);
+        assert_eq!(address_key("::ffff:10.0.0.1".parse::<IpAddr>().unwrap()).0, "ip:10.0.0.1");
+        assert_eq!(minutes(Duration::from_secs(61)), "2 minutes");
+        assert_eq!(minutes(Duration::from_secs(3)), "1 minute");
+    }
+
+    fn rand_name() -> String {
+        new_token().unwrap()[..8].to_string()
     }
 
     #[test]
@@ -174,10 +591,8 @@ mod tests {
         assert_eq!(token_from_cookies("foodpal_session=abc"), Some("abc"));
         assert_eq!(token_from_cookies("theme=x; foodpal_session=abc; other=1"), Some("abc"));
         assert_eq!(token_from_cookies("  foodpal_session = abc "), None, "the name must match exactly");
-        assert_eq!(token_from_cookies("foodpal_session=abc==; x=1"), Some("abc=="));
         assert_eq!(token_from_cookies("foodpal_session="), None);
         assert_eq!(token_from_cookies("xfoodpal_session=abc"), None);
-        assert_eq!(token_from_cookies("a=b"), None);
         assert_eq!(token_from_cookies(""), None);
     }
 

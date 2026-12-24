@@ -1,5 +1,6 @@
-//! Appearance preferences. They live in the `setting` table, so every page renders with them
-//! on the server (no flash of the wrong theme).
+//! Appearance preferences, per person. They live in the database, so every page renders with them
+//! on the server (no flash of the wrong theme). Someone who never changed one gets the shared value from before
+//! accounts existed, else the default.
 
 use crate::db;
 use rusqlite::{Connection, Result};
@@ -52,14 +53,15 @@ pub fn next_theme(current: &str) -> &'static str {
     THEMES[(i + 1) % THEMES.len()].0
 }
 
-/// Stored values that are missing or no longer allowed fall back to the default.
-pub fn load(c: &Connection) -> Result<Appearance> {
+/// Stored values that are missing or no longer allowed fall back to the default. `account` None: the shared values
+/// (the sign-in page, before anyone is signed in).
+pub fn load(c: &Connection, account: Option<i64>) -> Result<Appearance> {
     let d = Appearance::default();
     let get = |key: &str,
                options: &[(&'static str, &str)],
                default: &'static str|
      -> Result<&'static str> {
-        Ok(db::setting(c, key)?
+        Ok(db::account_setting(c, account, key)?
             .and_then(|v| pick(options, &v))
             .unwrap_or(default))
     };
@@ -68,7 +70,7 @@ pub fn load(c: &Connection) -> Result<Appearance> {
         size: get(SIZE_KEY, &SIZES, d.size)?,
         density: get(DENSITY_KEY, &DENSITIES, d.density)?,
         view: get(VIEW_KEY, &VIEWS, d.view)?,
-        reduce_motion: db::setting(c, MOTION_KEY)?.as_deref() == Some("1"),
+        reduce_motion: db::account_setting(c, account, MOTION_KEY)?.as_deref() == Some("1"),
     })
 }
 
@@ -122,7 +124,7 @@ pub fn parse_update(fields: &[(String, String)]) -> std::result::Result<Update, 
     })
 }
 
-pub fn save(c: &Connection, u: &Update) -> Result<()> {
+pub fn save(c: &Connection, account: i64, u: &Update) -> Result<()> {
     let tx = c.unchecked_transaction()?;
     for (key, value) in [
         (THEME_KEY, u.theme),
@@ -131,22 +133,23 @@ pub fn save(c: &Connection, u: &Update) -> Result<()> {
         (VIEW_KEY, u.view),
     ] {
         if let Some(v) = value {
-            db::set_setting(&tx, key, v)?;
+            db::set_account_setting(&tx, account, key, v)?;
         }
     }
     if let Some(on) = u.reduce_motion {
-        db::set_setting(&tx, MOTION_KEY, if on { "1" } else { "0" })?;
+        db::set_account_setting(&tx, account, MOTION_KEY, if on { "1" } else { "0" })?;
     }
     tx.commit()
 }
 
 /// `back` is only followed if it is a path on this site: it starts with one `/` and has no backslash
-/// (browsers treat `/\evil.com` like `//evil.com`) and no control characters (they would break the Location header).
+/// (browsers treat `/\evil.com` like `//evil.com`). Only printable ASCII: control characters would break the Location
+/// header, and FoodPal's own paths are percent-encoded, so anything else comes from a crafted link.
 pub fn local_path(back: &str) -> Option<&str> {
     let ok = back.starts_with('/')
         && !back.starts_with("//")
         && !back.contains('\\')
-        && !back.chars().any(|c| c.is_control());
+        && back.bytes().all(|b| (0x21..0x7f).contains(&b));
     ok.then_some(back)
 }
 
@@ -160,16 +163,20 @@ mod tests {
             .collect()
     }
 
+    /// Account 1 exists.
+    const ME: i64 = 1;
+
     fn mem() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         db::init(&c).unwrap();
+        assert_eq!(crate::auth::create_account(&c, "me", "h", true).unwrap(), ME);
         c
     }
 
     #[test]
     fn defaults_and_round_trip() {
         let c = mem();
-        assert_eq!(load(&c).unwrap(), Appearance::default());
+        assert_eq!(load(&c, Some(ME)).unwrap(), Appearance::default());
         let u = parse_update(&pairs(&[
             ("theme", "dark"),
             ("text_size", "xl"),
@@ -178,9 +185,9 @@ mod tests {
             ("reduce_motion", "1"),
         ]))
         .unwrap();
-        save(&c, &u).unwrap();
+        save(&c, ME, &u).unwrap();
         assert_eq!(
-            load(&c).unwrap(),
+            load(&c, Some(ME)).unwrap(),
             Appearance {
                 theme: "dark",
                 size: "xl",
@@ -194,14 +201,10 @@ mod tests {
     #[test]
     fn partial_updates_only_touch_sent_fields() {
         let c = mem();
-        save(
-            &c,
-            &parse_update(&pairs(&[("theme", "light"), ("view", "grid")])).unwrap(),
+        save(&c, ME, &parse_update(&pairs(&[("theme", "light"), ("view", "grid")])).unwrap(),
         )
         .unwrap();
-        save(
-            &c,
-            &parse_update(&pairs(&[
+        save(&c, ME, &parse_update(&pairs(&[
                 ("text_size", "large"),
                 ("back", "/settings"),
                 ("whatever", "x"),
@@ -209,7 +212,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let a = load(&c).unwrap();
+        let a = load(&c, Some(ME)).unwrap();
         assert_eq!(
             (a.theme, a.size, a.view, a.density, a.reduce_motion),
             ("light", "large", "grid", "comfortable", false)
@@ -257,8 +260,21 @@ mod tests {
         db::set_setting(&c, "theme", "neon").unwrap();
         db::set_setting(&c, "text_size", "xl").unwrap();
         db::set_setting(&c, "reduce_motion", "maybe").unwrap();
-        let a = load(&c).unwrap();
+        let a = load(&c, Some(ME)).unwrap();
         assert_eq!((a.theme, a.size, a.reduce_motion), ("system", "xl", false));
+    }
+
+    #[test]
+    fn each_person_has_their_own_appearance() {
+        let c = mem();
+        let other = crate::auth::create_account(&c, "other", "h", false).unwrap();
+        db::set_setting(&c, "theme", "dark").unwrap(); // shared, from before accounts
+        assert_eq!(load(&c, Some(other)).unwrap().theme, "dark", "the shared value is everyone's start");
+        save(&c, ME, &parse_update(&pairs(&[("theme", "light"), ("density", "compact")])).unwrap()).unwrap();
+        assert_eq!((load(&c, Some(ME)).unwrap().theme, load(&c, Some(ME)).unwrap().density), ("light", "compact"));
+        let o = load(&c, Some(other)).unwrap();
+        assert_eq!((o.theme, o.density), ("dark", "comfortable"), "one person's change is not another's");
+        assert_eq!(load(&c, None).unwrap().theme, "dark");
     }
 
     #[test]
@@ -294,6 +310,9 @@ mod tests {
             "/x\ny",
             "/a\0b",
             " /x",
+            "/\u{e9}",
+            "/a b",
+            "/x\u{7f}",
         ] {
             assert_eq!(local_path(bad), None, "{bad:?}");
         }

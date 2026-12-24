@@ -3,7 +3,7 @@
 A small recipe app you host yourself. Keep your ingredients, build recipes from them, scale the servings,
 and see the calories, protein, fat and carbs of every recipe, per serving and in total.
 
-One Rust binary and one SQLite file. No account, no tracking, no JavaScript framework.
+One Rust binary and one SQLite file. No cloud, no tracking, no JavaScript framework.
 
 ![A recipe in FoodPal](docs/recipe.png)
 
@@ -31,7 +31,7 @@ One Rust binary and one SQLite file. No account, no tracking, no JavaScript fram
 **Everyday use**
 - Shopping list that adds up the same ingredient across recipes.
 - Light and dark theme, text size, density, and a layout for phones.
-- One-click backup and an optional password.
+- An account for each person you share it with, and one-click backup.
 
 ## Install
 
@@ -45,7 +45,8 @@ cd FoodPal
 docker compose up -d --build
 ```
 
-Open <http://localhost:8080>. FoodPal starts again by itself after a crash or a reboot.
+Open <http://localhost:8080>. The first time, FoodPal asks for a setup code: run `docker compose logs foodpal` to see it,
+then create your account (see [Accounts](#accounts)). FoodPal starts again by itself after a crash or a reboot.
 
 **Port 8080 already taken?** Put another one in a file named `.env` next to `docker-compose.yml`, then run the last command again:
 
@@ -70,7 +71,35 @@ cargo build --release
 ./target/release/foodpal
 ```
 
-Open <http://localhost:8080>. FoodPal runs until you close the terminal.
+Open <http://localhost:8080> and create your account with the setup code that FoodPal printed in the terminal
+(see [Accounts](#accounts)). FoodPal runs until you close the terminal.
+
+## Accounts
+
+Everyone signs in with their own username and password. All accounts share the same recipes, folders, ingredients
+and shopping list. The look (theme, text size and so on) is saved per person.
+
+**First start.** FoodPal prints a one-time setup code in its log:
+
+```text
+No accounts yet. Open FoodPal in your browser and enter this setup code to create the admin account: ABCD-EFGH-JKLM
+```
+
+With Docker, see it with `docker compose logs foodpal`. Open FoodPal, enter the code and choose a username and a
+password. That first account is an admin. Without the code nobody can create it, so it is safe to start FoodPal on a
+shared network.
+
+**Add someone.** Settings, then People: type a username and a password and give both to them. They can change the
+password under Settings, then Account. Switch on "Admin" only for people who may also add and remove others and
+download backups.
+
+**Forgot a password?** An admin can set a new one under Settings, then People. If you are the only admin and forgot
+yours, run this on the server. It prints a new password and signs that account out everywhere:
+
+```sh
+docker compose exec -u foodpal foodpal foodpal reset-password yourname   # with Docker
+./target/release/foodpal reset-password yourname                         # without Docker
+```
 
 ## Where your data is
 
@@ -81,7 +110,8 @@ Everything is in one file, and restarting or updating FoodPal does not touch it.
 | Docker         | `data/foodpal.db`, next to `docker-compose.yml`            |
 | Without Docker | `~/.local/share/foodpal/foodpal.db`, wherever you start it |
 
-FoodPal prints the full path when it starts.
+FoodPal prints the full path when it starts. The file holds the password hashes, so only its owner can read it. With
+Docker that owner is the container's user (uid 10001); use "Download backup" rather than copying the file.
 
 **Coming from an older version?**
 - Without Docker, the database used to be `foodpal.db` in the folder you started from. Start FoodPal once from that folder and it copies the file to the new place. The old file stays as it was.
@@ -94,7 +124,9 @@ FoodPal prints the full path when it starts.
 
 ### Back up and restore
 
-**Back up:** Settings, then "Download backup". You get one file with everything in it: recipes, photos, ingredients, shopping list and settings. It is safe to do while you use the app.
+**Back up:** Settings, then "Download backup" (admins only). You get one file with everything in it: recipes, photos,
+ingredients, shopping list, settings and accounts. Keep it private: it holds the password hashes. It is safe to do
+while you use the app.
 
 **Restore** replaces everything in FoodPal with the backup. With Docker:
 
@@ -112,16 +144,22 @@ All optional. Set them as environment variables or in a `.env` file (see [`.env.
 
 | Variable           | Default                             | Meaning                                                            |
 |--------------------|-------------------------------------|--------------------------------------------------------------------|
-| `FOODPAL_PASSWORD` | _(none)_                            | Ask for this password before showing anything                      |
 | `FOODPAL_PORT`     | `8080`                              | Docker only: the port on your machine                              |
 | `FOODPAL_ADDR`     | `0.0.0.0:8080`                      | Without Docker: the address and port to listen on                  |
 | `FOODPAL_DB`       | `~/.local/share/foodpal/foodpal.db` | Without Docker: the database file                                  |
 
-### Before you open it to the internet
+### Sharing it with someone outside your home
 
-- Without `FOODPAL_PASSWORD`, anyone who can reach the app can read and change everything. Keep it on a network you trust, or set a long password.
-- Passwords travel in clear text over plain HTTP. Put an HTTPS reverse proxy such as Caddy, nginx or Traefik in front, and have it send `X-Forwarded-Proto: https`.
-- Restarting FoodPal signs everyone out. Your recipes are not affected.
+- The easiest safe way is a private network such as [Tailscale](https://tailscale.com/) or WireGuard. Your friend
+  joins it and opens FoodPal on its private address, and nothing is open to the internet.
+- If you open a port instead, put an HTTPS reverse proxy such as Caddy, nginx or Traefik in front, and have it send
+  `X-Forwarded-Proto: https`. Over plain HTTP, passwords and sessions travel in clear text. With the proxy on the same
+  machine, publish FoodPal on localhost only: `ports: ["127.0.0.1:${FOODPAL_PORT:-8080}:8080"]` in `docker-compose.yml`.
+- Sign-in attempts are limited per 15 minutes: 5 per username from one address, 50 per username in all, and 20 per
+  address. Behind a proxy every visitor has the proxy's address, so those 20 are shared. People who are already signed
+  in are not affected.
+- Every account can change and delete every recipe. Keep backups.
+- `FOODPAL_PASSWORD` from older versions is no longer used. Remove it and create accounts instead.
 
 ## About the numbers
 
