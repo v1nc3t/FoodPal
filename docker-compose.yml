@@ -1,5 +1,7 @@
 services:
   foodpal:
+    # The released image; tag 1 follows every 1.x release. `docker compose up -d --build` builds it from this folder instead.
+    image: ghcr.io/v1nc3t/foodpal:1
     build: .
     init: true
     # The host port can be changed with FOODPAL_PORT (in .env or the environment) if 8080 is taken.

@@ -37,12 +37,13 @@ One Rust binary and one SQLite file. No cloud, no tracking, no JavaScript framew
 
 ### Docker (recommended)
 
-You need [Docker](https://docs.docker.com/get-docker/) with Compose.
+You need [Docker](https://docs.docker.com/get-docker/) with Compose. The image `ghcr.io/v1nc3t/foodpal` runs on x86_64
+and on 64-bit ARM, such as a Raspberry Pi with a 64-bit system.
 
 ```sh
-git clone https://github.com/v1nc3t/FoodPal.git
-cd FoodPal
-docker compose up -d --build
+mkdir foodpal && cd foodpal
+curl -fsSLO https://raw.githubusercontent.com/v1nc3t/FoodPal/main/docker-compose.yml
+docker compose up -d
 ```
 
 Open <http://localhost:8080>. The first time, FoodPal asks for a setup code: run `docker compose logs foodpal` to see it,
@@ -54,11 +55,23 @@ then create your account (see [Accounts](#accounts)). FoodPal starts again by it
 FOODPAL_PORT=8090
 ```
 
-| To do this      | Run                                           |
-|-----------------|-----------------------------------------------|
-| Update          | `git pull && docker compose up -d --build`    |
-| See the logs    | `docker compose logs -f`                      |
-| Stop            | `docker compose down`                         |
+| To do this      | Run                                              |
+|-----------------|--------------------------------------------------|
+| Update          | `docker compose pull && docker compose up -d`    |
+| See the logs    | `docker compose logs -f`                         |
+| Stop            | `docker compose down`                            |
+
+The tag `1` in `docker-compose.yml` follows every 1.x release. To update only when you choose, put an exact version
+there instead, such as `ghcr.io/v1nc3t/foodpal:1.1.0` (see [Releases](https://github.com/v1nc3t/FoodPal/releases)).
+
+**Without Compose:**
+
+```sh
+docker run -d --name foodpal --restart unless-stopped -p 8080:8080 -v "$PWD/data:/data" ghcr.io/v1nc3t/foodpal:1
+```
+
+**Build the image yourself:** clone this repository and run `docker compose up -d --build` in it. Update with
+`git pull && docker compose up -d --build`.
 
 ### Without Docker
 
@@ -66,8 +79,8 @@ FOODPAL_PORT=8090
 [Releases](https://github.com/v1nc3t/FoodPal/releases), then:
 
 ```sh
-tar xzf foodpal-v1.0.0-x86_64-linux.tar.gz
-./foodpal-v1.0.0-x86_64-linux/foodpal
+tar xzf foodpal-v1.1.0-x86_64-linux.tar.gz
+./foodpal-v1.1.0-x86_64-linux/foodpal
 ```
 
 **From source:** install Rust with [rustup](https://rustup.rs/) and a C compiler (`build-essential` on Debian and Ubuntu), then:
