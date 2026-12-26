@@ -19,7 +19,7 @@ use maud::Html;
 use rusqlite::Connection;
 use serde::Deserialize;
 use auth::Account;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use views::{Card, Flash, IngredientForm, ListQuery, RecipeForm, RowForm, Shell};
@@ -29,6 +29,7 @@ struct AppState {
     db: Arc<Mutex<Connection>>,
     http: reqwest::Client,
     auth: Arc<auth::Auth>,
+    proxies: Arc<auth::TrustedProxies>,
 }
 
 impl AppState {
@@ -362,13 +363,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let addr = env_or("FOODPAL_ADDR", "0.0.0.0:8080");
     let conn = db::open(&path)?;
     let auth = auth::Auth::new(auth::account_count(&conn)? == 0)?;
+    let proxies = auth::TrustedProxies::parse(&env_opt("FOODPAL_TRUSTED_PROXIES").unwrap_or_default())?;
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         http: nutrition::client()?,
         auth: Arc::new(auth),
+        proxies: Arc::new(proxies),
     };
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("FoodPal listening on http://{addr} (database: {})", path.display());
+    if !state.proxies.is_empty() {
+        println!("Sign-in limits use the visitor address from X-Forwarded-For when the request comes from FOODPAL_TRUSTED_PROXIES.");
+    }
     if env_opt("FOODPAL_PASSWORD").is_some() {
         println!("FOODPAL_PASSWORD is no longer used: everyone signs in with their own account. You can remove it.");
     }
@@ -1522,6 +1528,12 @@ fn session_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(auth::token_from_cookies)
 }
 
+/// The visitor's address, for the attempt limits: see `auth::TrustedProxies`.
+fn client_ip(s: &AppState, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    let forwarded_for = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
+    s.proxies.client_ip(peer.ip(), forwarded_for)
+}
+
 /// Behind a reverse proxy that terminates HTTPS, cookies get the Secure flag.
 fn over_https(headers: &HeaderMap) -> bool {
     headers
@@ -1683,7 +1695,7 @@ async fn login(
         let name: String = username.chars().take(auth::USERNAME_MAX).collect();
         Ok((status, views::login(&prefs, Some(msg), &name, after_login(&f.next))).into_response())
     };
-    let keys = auth::attempt_keys(username, peer.ip());
+    let keys = auth::attempt_keys(username, client_ip(&s, peer, &headers));
     if let Err(wait) = s.auth.try_attempt(&keys) {
         return refuse(StatusCode::TOO_MANY_REQUESTS, &format!("Too many attempts. Try again in {}.", auth::minutes(wait)));
     }
@@ -1747,7 +1759,7 @@ async fn setup(
         let name: String = f.username.trim().chars().take(auth::USERNAME_MAX).collect();
         Ok((status, views::setup(&prefs, Some(msg), &name)).into_response())
     };
-    if let Err(wait) = s.auth.try_attempt(&[auth::address_key(peer.ip())]) {
+    if let Err(wait) = s.auth.try_attempt(&[auth::address_key(client_ip(&s, peer, &headers))]) {
         return refuse(StatusCode::TOO_MANY_REQUESTS, &format!("Too many attempts. Try again in {}.", auth::minutes(wait)));
     }
     if !s.auth.setup_code_ok(&f.code) {
@@ -1789,14 +1801,15 @@ async fn change_password(
     Form(f): Form<PasswordForm>,
 ) -> Res {
     let fail = |msg: &str| settings_error(&s, &me, &sh, views::Section::Account, msg, "");
-    if let Err(wait) = s.auth.try_attempt(&auth::attempt_keys(&me.username, peer.ip())) {
+    let ip = client_ip(&s, peer, &headers);
+    if let Err(wait) = s.auth.try_attempt(&auth::attempt_keys(&me.username, ip)) {
         return fail(&format!("Too many attempts. Try again in {}.", auth::minutes(wait)));
     }
     let hash = auth::password_hash(&s.db(), me.id)?;
     if f.current.chars().count() > auth::PASSWORD_MAX || !auth::verify_blocking(f.current.clone(), hash).await {
         return fail("Your current password is not right.");
     }
-    s.auth.forget(&auth::attempt_keys(&me.username, peer.ip())[0].0);
+    s.auth.forget(&auth::attempt_keys(&me.username, ip)[0].0);
     if let Err(m) = auth::check_new_password(&f.password, &f.confirm) {
         return fail(m);
     }
@@ -2761,6 +2774,7 @@ mod tests {
             auth: Arc::new(auth::Auth::new(auth::account_count(&conn).unwrap() == 0).unwrap()),
             db: Arc::new(Mutex::new(conn)),
             http: nutrition::client().unwrap(),
+            proxies: Arc::new(auth::TrustedProxies::default()),
         };
         let code = state.auth.setup_code().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

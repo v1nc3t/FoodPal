@@ -315,10 +315,65 @@ const TRIES_PER_NAME_AND_ADDRESS: u32 = 5;
 const TRIES_PER_NAME: u32 = 50;
 const TRIES_PER_ADDRESS: u32 = 20;
 
+/// The reverse proxies whose `X-Forwarded-For` header FoodPal believes (`FOODPAL_TRUSTED_PROXIES`): addresses or
+/// networks such as `172.16.0.0/12, 10.0.0.1`. Without them, every visitor behind a proxy has the proxy's address and
+/// shares its 20 tries; any other sender could write anything in that header, so it counts only from these.
+#[derive(Debug, Default)]
+pub struct TrustedProxies(Vec<(IpAddr, u8)>);
+
+impl TrustedProxies {
+    pub fn parse(list: &str) -> std::result::Result<TrustedProxies, String> {
+        let bad = |item: &str| format!("FOODPAL_TRUSTED_PROXIES: \"{item}\" is not an address or a network like 172.16.0.0/12");
+        let mut nets = Vec::new();
+        for item in list.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+            let (addr, bits) = item.split_once('/').map_or((item, None), |(a, b)| (a, Some(b)));
+            let ip = canonical(addr.parse::<IpAddr>().map_err(|_| bad(item))?);
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            let bits = match bits {
+                None => max,
+                Some(b) => b.parse::<u8>().ok().filter(|b| *b <= max).ok_or_else(|| bad(item))?,
+            };
+            nets.push((ip, bits));
+        }
+        Ok(TrustedProxies(nets))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        self.0.iter().any(|&(net, bits)| match (net, ip) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => bits == 0 || (u32::from(n) ^ u32::from(a)) >> (32 - u32::from(bits)) == 0,
+            (IpAddr::V6(n), IpAddr::V6(a)) => bits == 0 || (u128::from(n) ^ u128::from(a)) >> (128 - u32::from(bits)) == 0,
+            _ => false,
+        })
+    }
+
+    /// The visitor's address: the connection's, or, when that is a trusted proxy, the last address in the
+    /// `X-Forwarded-For` it sent (the one the proxy itself saw). A missing or broken header keeps the proxy's address.
+    pub fn client_ip(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+        if !self.contains(peer) {
+            return peer;
+        }
+        forwarded_for
+            .and_then(|h| h.rsplit(',').next())
+            .and_then(|last| last.trim().parse::<IpAddr>().ok())
+            .map_or(peer, canonical)
+    }
+}
+
+/// `::ffff:10.0.0.1` is the IPv4 address 10.0.0.1.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
 /// The counter for the address an attempt came from. IPv6 addresses count per /64, the block one home or server
 /// usually gets.
-// shortcut: behind a reverse proxy every request has the proxy's address, so the address limit is shared by everyone;
-// existing sessions keep working. Trust X-Forwarded-For only if you need per-visitor limits behind a proxy.
 pub fn address_key(ip: IpAddr) -> (String, u32) {
     let ip = match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -580,6 +635,30 @@ mod tests {
         assert_eq!(address_key("::ffff:10.0.0.1".parse::<IpAddr>().unwrap()).0, "ip:10.0.0.1");
         assert_eq!(minutes(Duration::from_secs(61)), "2 minutes");
         assert_eq!(minutes(Duration::from_secs(3)), "1 minute");
+    }
+
+    #[test]
+    fn the_visitor_address_comes_from_trusted_proxies_only() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let proxies = TrustedProxies::parse("172.16.0.0/12, 10.0.0.1 fd00::/8").unwrap();
+        // From a trusted proxy: the last address in X-Forwarded-For, the one the proxy saw.
+        assert_eq!(proxies.client_ip(ip("172.20.0.5"), Some("6.6.6.6, 203.0.113.7")), ip("203.0.113.7"));
+        assert_eq!(proxies.client_ip(ip("10.0.0.1"), Some(" 2001:db8::1 ")), ip("2001:db8::1"));
+        assert_eq!(proxies.client_ip(ip("::ffff:172.31.255.1"), Some("::ffff:198.51.100.2")), ip("198.51.100.2"));
+        assert_eq!(proxies.client_ip(ip("fd12::3"), Some("198.51.100.2")), ip("198.51.100.2"));
+        // A missing or broken header keeps the proxy's address.
+        assert_eq!(proxies.client_ip(ip("172.20.0.5"), None), ip("172.20.0.5"));
+        assert_eq!(proxies.client_ip(ip("172.20.0.5"), Some("203.0.113.7, nonsense")), ip("172.20.0.5"));
+        // Anyone else cannot choose their address.
+        assert_eq!(proxies.client_ip(ip("172.32.0.1"), Some("203.0.113.7")), ip("172.32.0.1"));
+        assert_eq!(proxies.client_ip(ip("10.0.0.2"), Some("203.0.113.7")), ip("10.0.0.2"));
+        assert_eq!(TrustedProxies::default().client_ip(ip("172.20.0.5"), Some("203.0.113.7")), ip("172.20.0.5"));
+        // /0 trusts everyone.
+        assert_eq!(TrustedProxies::parse("0.0.0.0/0").unwrap().client_ip(ip("8.8.8.8"), Some("1.1.1.1")), ip("1.1.1.1"));
+        assert!(TrustedProxies::parse("").unwrap().is_empty());
+        for bad in ["172.16.0.0/33", "fd00::/129", "proxy", "10.0.0.1/", "10.0.0.1/x"] {
+            assert!(TrustedProxies::parse(bad).is_err(), "{bad}");
+        }
     }
 
     fn rand_name() -> String {

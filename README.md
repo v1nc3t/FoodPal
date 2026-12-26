@@ -155,6 +155,7 @@ All optional. Set them as environment variables or in a `.env` file (see [`.env.
 | `FOODPAL_PORT`     | `8080`                              | Docker only: the port on your machine                              |
 | `FOODPAL_ADDR`     | `0.0.0.0:8080`                      | Without Docker: the address and port to listen on                  |
 | `FOODPAL_DB`       | `~/.local/share/foodpal/foodpal.db` | Without Docker: the database file                                  |
+| `FOODPAL_TRUSTED_PROXIES` | none                         | Behind a reverse proxy: its address or network, for example `172.16.0.0/12`. See below. |
 
 ### Sharing it with someone outside your home
 
@@ -164,8 +165,11 @@ All optional. Set them as environment variables or in a `.env` file (see [`.env.
   `X-Forwarded-Proto: https`. Over plain HTTP, passwords and sessions travel in clear text. With the proxy on the same
   machine, publish FoodPal on localhost only: `ports: ["127.0.0.1:${FOODPAL_PORT:-8080}:8080"]` in `docker-compose.yml`.
 - Sign-in attempts are limited per 15 minutes: 5 per username from one address, 50 per username in all, and 20 per
-  address. Behind a proxy every visitor has the proxy's address, so those 20 are shared. People who are already signed
-  in are not affected.
+  address. People who are already signed in are not affected.
+- Behind a proxy every visitor has the proxy's address, so those 20 are shared, unless you set
+  `FOODPAL_TRUSTED_PROXIES` to the proxy's address or network. Then FoodPal takes the visitor's address from the last
+  entry of the proxy's `X-Forwarded-For` header (nginx, Caddy and Traefik send it). It believes that header only from
+  those addresses, so set it only to your proxy: everyone else who can reach FoodPal could otherwise choose their address.
 - Every account can change and delete every recipe. Keep backups.
 - `FOODPAL_PASSWORD` from older versions is no longer used. Remove it and create accounts instead.
 
