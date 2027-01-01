@@ -175,6 +175,7 @@ fn app(state: AppState) -> Router {
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/setup", get(setup_page).post(setup))
+        .route("/forgot-password", get(forgot_password_page))
         .route("/recipes", post(create_recipe))
         .route("/recipes/new", get(new_recipe))
         .route("/recipes/{id}", get(show_recipe).post(update_recipe))
@@ -1586,7 +1587,7 @@ async fn gate(State(s): State<AppState>, mut req: Request, next: Next) -> Respon
             Redirect::to("/setup").into_response()
         };
     }
-    if path == "/login" || path == "/setup" {
+    if path == "/login" || path == "/setup" || path == "/forgot-password" {
         return next.run(req).await;
     }
     let account = match session_token(req.headers()).map(|t| auth::session_account(&s.db(), t)) {
@@ -1722,6 +1723,10 @@ async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Res {
         Redirect::to("/login"),
     )
         .into_response())
+}
+
+async fn forgot_password_page(State(s): State<AppState>) -> Res {
+    Ok(views::forgot_password(&prefs::load(&s.db(), None)?).into_response())
 }
 
 async fn setup_page(State(s): State<AppState>) -> Res {
@@ -2829,6 +2834,7 @@ mod tests {
         assert!(r.headers()["content-security-policy"].to_str().unwrap().contains("script-src 'self'"));
         assert_eq!(r.headers()["x-frame-options"], "DENY");
         assert_eq!(c.get("/login", "").await.status(), 303);
+        assert_eq!(c.get("/forgot-password", "").await.status(), 303);
         assert_eq!(c.get("/api/ingredients?q=a", "").await.status(), 401);
         assert_eq!(c.get("/setup", "").await.status(), 200);
         let admin = [("code", code.as_str()), ("username", "ann"), ("password", "correct horse"), ("confirm", "correct horse")];
@@ -2848,6 +2854,7 @@ mod tests {
         let r = c.get("/?folder=1", "").await;
         assert_eq!((r.status().as_u16(), location(&r)), (303, "/login?next=%2F%3Ffolder%3D1"));
         assert_eq!(c.get("/", "foodpal_session=00").await.status(), 303);
+        assert_eq!(c.get("/forgot-password", "").await.status(), 200, "open without an account");
         let page = c.get("/", &ann).await;
         assert_eq!(page.status(), 200);
         assert!(page.text().await.unwrap().contains(">ann<"), "the sidebar names who is signed in");

@@ -724,6 +724,13 @@ html.js .photo-form .upload { display: none; }
 .login-card > p { margin: -.5rem 0 0; }
 .login-card .notice { margin: 0; }
 .btn.block { width: 100%; height: max(2.75rem, var(--h)); }
+.login-card > .btn.ghost { margin-top: -.5rem; }
+.forgot { display: flex; flex-direction: column; gap: .375rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.forgot h2 { font-size: var(--fs-base); }
+.forgot p { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
+.forgot b { color: var(--text); font-weight: 600; }
+.forgot code { color: var(--text); font: .92em var(--mono); overflow-wrap: anywhere; }
+.forgot .cmd { display: block; padding: .5rem .625rem; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--hover); user-select: all; }
 
 /* ---------- no JavaScript ---------- */
 html:not(.js) .finder, html:not(.js) #add, html:not(.js) .remove, html:not(.js) .js-only { display: none; }

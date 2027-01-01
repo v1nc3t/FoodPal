@@ -531,7 +531,35 @@ pub fn login(pf: &Appearance, error: Option<&str>, username: &str, next: &str) -
                         autofocus[!username.is_empty()] autocomplete="current-password";
                 }
                 button.btn.primary.block type="submit" { (icon("log-in")) span { "Sign in" } }
+                a.btn.ghost.block href="/forgot-password" { (icon("key-round")) span { "Forgot password?" } }
                 p.hint { "No account? Ask the person who runs this FoodPal to add you." }
+            }
+        }
+    })
+}
+
+/// What to do without a password. FoodPal sends no email, so a new one comes from an admin, or for an admin from
+/// the server's `reset-password` command.
+pub fn forgot_password(pf: &Appearance) -> Html {
+    document(pf, "Forgot password", html! {
+        main.login id="main" {
+            div.login-card {
+                div.login-brand { (icon_c("logo", "logo")) h1 { "Forgot password?" } }
+                p.muted { "FoodPal sends no email, so a new password comes from an admin of this FoodPal." }
+                section.forgot {
+                    h2 { "Ask an admin" }
+                    p {
+                        "They open " b { "Settings › People" } ", choose " b { "Set password" } " next to your username "
+                        "and give you the new password. Sign in with it, then choose your own in " b { "Settings › Account" } "."
+                    }
+                }
+                section.forgot {
+                    h2 { "Are you the admin?" }
+                    p { "Run this on the server with your username. It prints a new password." }
+                    code.cmd { "docker compose exec -u foodpal foodpal foodpal reset-password yourname" }
+                    p { "Without Docker: " code { "foodpal reset-password yourname" } }
+                }
+                a.btn.block href="/login" { (icon("log-in")) span { "Back to sign in" } }
             }
         }
     })
@@ -2389,6 +2417,14 @@ mod tests {
         assert!(s.contains(r#"type="password""#) && s.contains(r#"action="/login""#));
         assert!(!s.contains("<script>alert(1)"), "next is escaped");
         assert!(!s.contains("sidebar") && !s.contains("/settings"), "nothing to navigate to before signing in");
+        assert!(s.contains(r#"href="/forgot-password""#));
+    }
+
+    #[test]
+    fn forgot_password_page_tells_who_sets_a_new_one() {
+        let s = forgot_password(&Appearance::default()).into_string();
+        assert!(s.contains("Settings › People") && s.contains("reset-password yourname"));
+        assert!(s.contains(r#"href="/login""#) && !s.contains("sidebar") && !s.contains("<form"));
     }
 
     #[test]

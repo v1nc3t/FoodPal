@@ -114,7 +114,8 @@ shared network.
 password under Settings, then Account. Switch on "Admin" only for people who may also add and remove others and
 download backups.
 
-**Forgot a password?** An admin can set a new one under Settings, then People. If you are the only admin and forgot
+**Forgot a password?** The sign-in page has a "Forgot password?" button that explains these steps. An admin can set
+a new one under Settings, then People. If you are the only admin and forgot
 yours, run this on the server. It prints a new password and signs that account out everywhere:
 
 ```sh
