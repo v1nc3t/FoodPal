@@ -220,6 +220,7 @@ fn app(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), error_pages))
         // A visitor who is not signed in never reaches a handler or the database.
         .layer(middleware::from_fn_with_state(state.clone(), gate))
+        .layer(middleware::from_fn(time_limit))
         // Outermost, so every answer has them, the gate's redirects included.
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -1529,10 +1530,27 @@ fn session_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(auth::token_from_cookies)
 }
 
-/// The visitor's address, for the attempt limits: see `auth::TrustedProxies`.
+/// The visitor's address, for the attempt limits: see `auth::TrustedProxies`. Only the last entry counts (the one the
+/// proxy added), so a byte the visitor put in front of it cannot make the whole header unreadable.
 fn client_ip(s: &AppState, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    let forwarded_for = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
-    s.proxies.client_ip(peer.ip(), forwarded_for)
+    s.proxies.client_ip(peer.ip(), forwarded_for(headers))
+}
+
+/// The entries of every `X-Forwarded-For` line, last first, as bytes: a byte a visitor put in front cannot make the
+/// entries the proxies added unreadable.
+fn forwarded_for(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers.get_all("x-forwarded-for").iter().rev().flat_map(|v| v.as_bytes().rsplit(|&b| b == b','))
+}
+
+/// Longest a request may take, body included: enough for a photo over a slow line. Nobody can hold a request open to
+/// finish it later with rights they lost meanwhile (a removed account, a reset password).
+const REQUEST_SECS: u64 = 120;
+
+async fn time_limit(req: Request, next: Next) -> Response {
+    match tokio::time::timeout(std::time::Duration::from_secs(REQUEST_SECS), next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "The request took too long.").into_response(),
+    }
 }
 
 /// Behind a reverse proxy that terminates HTTPS, cookies get the Secure flag.
@@ -1641,10 +1659,22 @@ fn admin_only(me: &Account) -> Res<()> {
     if me.admin { Ok(()) } else { Err(AppError::Forbidden) }
 }
 
-/// Starts a session for the account and sends the browser to `to` with its cookie.
-fn signed_in(s: &AppState, headers: &HeaderMap, account_id: i64, to: &str) -> Res {
+/// The admin check again, just before a write: the gate read the account when the request arrived, and the body and
+/// the hash can take a while. An admin removed or signed out meanwhile writes nothing.
+fn still_admin(db: &Connection, headers: &HeaderMap) -> Res<()> {
+    match session_token(headers).map(|t| auth::session_account(db, t)).transpose()? {
+        Some(Some(a)) if a.admin => Ok(()),
+        _ => Err(AppError::Forbidden),
+    }
+}
+
+/// Starts a session for the account and sends the browser to `to` with its cookie. `hash` is the password hash that
+/// was checked; if it changed meanwhile (a reset), no session starts and the browser goes back to sign in.
+fn signed_in(s: &AppState, headers: &HeaderMap, account_id: i64, hash: &str, to: &str) -> Res {
     let token = auth::new_token()?;
-    auth::start_session(&s.db(), account_id, &token)?;
+    if !auth::start_session(&s.db(), account_id, &token, hash)? {
+        return redirect("/login");
+    }
     Ok((
         [(header::SET_COOKIE, auth::session_cookie(&token, over_https(headers)))],
         Redirect::to(to),
@@ -1706,12 +1736,16 @@ async fn login(
         auth::login_record(&s.db(), username)?
     };
     let (account, hash) = found.unzip();
-    if !auth::verify_blocking(f.password.clone(), hash).await {
-        return refuse(StatusCode::FORBIDDEN, "Wrong username or password.");
+    match auth::verify_blocking(f.password.clone(), hash.clone()).await {
+        Err(busy) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &busy.to_string()),
+        Ok(false) => return refuse(StatusCode::FORBIDDEN, "Wrong username or password."),
+        Ok(true) => {}
     }
-    let Some(account) = account else { return refuse(StatusCode::FORBIDDEN, "Wrong username or password.") };
+    let (Some(account), Some(hash)) = (account, hash) else {
+        return refuse(StatusCode::FORBIDDEN, "Wrong username or password.");
+    };
     s.auth.forget(&keys[0].0);
-    signed_in(&s, &headers, account.id, after_login(&f.next))
+    signed_in(&s, &headers, account.id, &hash, after_login(&f.next))
 }
 
 async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Res {
@@ -1781,7 +1815,7 @@ async fn setup(
     let id = auth::create_first_admin(&s.db(), username, &hash)?;
     s.auth.setup_done();
     match id {
-        Some(id) => signed_in(&s, &headers, id, "/"),
+        Some(id) => signed_in(&s, &headers, id, &hash, "/"),
         None => redirect("/login"), // someone else finished setup first
     }
 }
@@ -1796,31 +1830,39 @@ struct PasswordForm {
     confirm: String,
 }
 
-/// Your own new password. Needs the current one (counted like a sign-in attempt); signs out your other devices.
+/// Your own new password. Needs the current one (5 wrong tries per 15 minutes). Ends every session, this one included,
+/// and starts a new one here: a copy of the old cookie stops working too.
 async fn change_password(
     State(s): State<AppState>,
     Extension(me): Extension<Account>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     sh: Shell,
     Form(f): Form<PasswordForm>,
 ) -> Res {
     let fail = |msg: &str| settings_error(&s, &me, &sh, views::Section::Account, msg, "");
-    let ip = client_ip(&s, peer, &headers);
-    if let Err(wait) = s.auth.try_attempt(&auth::attempt_keys(&me.username, ip)) {
+    let key = auth::password_change_key(me.id);
+    if let Err(wait) = s.auth.try_attempt(std::slice::from_ref(&key)) {
         return fail(&format!("Too many attempts. Try again in {}.", auth::minutes(wait)));
     }
-    let hash = auth::password_hash(&s.db(), me.id)?;
-    if f.current.chars().count() > auth::PASSWORD_MAX || !auth::verify_blocking(f.current.clone(), hash).await {
+    let old = auth::password_hash(&s.db(), me.id)?;
+    if f.current.chars().count() > auth::PASSWORD_MAX {
         return fail("Your current password is not right.");
     }
-    s.auth.forget(&auth::attempt_keys(&me.username, ip)[0].0);
+    match auth::verify_blocking(f.current.clone(), old.clone()).await {
+        Err(busy) => return fail(&busy.to_string()),
+        Ok(false) => return fail("Your current password is not right."),
+        Ok(true) => {}
+    }
+    s.auth.forget(&key.0);
     if let Err(m) = auth::check_new_password(&f.password, &f.confirm) {
         return fail(m);
     }
     let hash = auth::hash_blocking(f.password.clone()).await.map_err(AppError::Internal)?;
-    auth::set_password(&s.db(), me.id, &hash, session_token(&headers))?;
-    redirect("/settings?ok=password#account")
+    let changed = auth::set_password(&s.db(), me.id, &hash, old.as_deref())?;
+    if !changed {
+        return fail("Your password was just changed somewhere else. Sign in again with the new one.");
+    }
+    signed_in(&s, &headers, me.id, &hash, "/settings?ok=password#account")
 }
 
 #[derive(Deserialize)]
@@ -1834,7 +1876,13 @@ struct PersonForm {
     admin: String,
 }
 
-async fn add_person(State(s): State<AppState>, Extension(me): Extension<Account>, sh: Shell, Form(f): Form<PersonForm>) -> Res {
+async fn add_person(
+    State(s): State<AppState>,
+    Extension(me): Extension<Account>,
+    headers: HeaderMap,
+    sh: Shell,
+    Form(f): Form<PersonForm>,
+) -> Res {
     admin_only(&me)?;
     let draft: String = f.username.trim().chars().take(auth::USERNAME_MAX).collect();
     let fail = |msg: &str| settings_error(&s, &me, &sh, views::Section::People, msg, &draft);
@@ -1846,7 +1894,11 @@ async fn add_person(State(s): State<AppState>, Extension(me): Extension<Account>
         return fail(m);
     }
     let hash = auth::hash_blocking(f.password.clone()).await.map_err(AppError::Internal)?;
-    let created = auth::create_account(&s.db(), username, &hash, f.admin == "1"); // the lock must be gone before `fail` renders
+    let created = {
+        let db = s.db(); // the lock must be gone before `fail` renders
+        still_admin(&db, &headers)?;
+        auth::create_account(&db, username, &hash, f.admin == "1")
+    };
     match created {
         Ok(_) => redirect("/settings?ok=added#people"),
         Err(e) if db::is_constraint(&e) => fail("That username is taken."),
@@ -1864,6 +1916,7 @@ struct NewPasswordForm {
 async fn reset_person_password(
     State(s): State<AppState>,
     Extension(me): Extension<Account>,
+    headers: HeaderMap,
     sh: Shell,
     Path(id): Path<i64>,
     Form(f): Form<NewPasswordForm>,
@@ -1876,7 +1929,12 @@ async fn reset_person_password(
         return settings_error(&s, &me, &sh, views::Section::People, m, "");
     }
     let hash = auth::hash_blocking(f.password.clone()).await.map_err(AppError::Internal)?;
-    if !auth::set_password(&s.db(), id, &hash, None)? {
+    let changed = {
+        let db = s.db();
+        still_admin(&db, &headers)?;
+        auth::set_password(&db, id, &hash, None)?
+    };
+    if !changed {
         return Err(AppError::NotFound);
     }
     redirect("/settings?ok=reset#people")
@@ -2750,6 +2808,16 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_entries_come_last_first_across_lines() {
+        let mut h = HeaderMap::new();
+        assert_eq!(forwarded_for(&h).count(), 0);
+        h.append("x-forwarded-for", header::HeaderValue::from_bytes(b"\xff\xfe, 203.0.113.7").unwrap());
+        h.append("x-forwarded-for", header::HeaderValue::from_static("198.51.100.2"));
+        let got: Vec<&[u8]> = forwarded_for(&h).collect();
+        assert_eq!(got, [b"198.51.100.2".as_slice(), b" 203.0.113.7", b"\xff\xfe"]);
+    }
+
+    #[test]
     fn cross_site_changes_are_refused() {
         let h = |pairs: &[(&'static str, &str)]| {
             let mut m = HeaderMap::new();
@@ -2905,13 +2973,16 @@ mod tests {
         let forged = c.http.post(format!("{}/folders", c.base)).header("cookie", &ann).header("origin", "http://evil.example").header("content-type", FORM).body("name=x").send().await.unwrap();
         assert_eq!(forged.status(), 403);
 
-        // Bob changes his password: his other session ends, this one stays.
+        // Bob changes his password: every old session ends, this browser gets a new one.
         let other = session(&c.post("/login", "", &[("username", "bob"), ("password", "bob's password")]).await);
         let r = c.post("/settings/password", &bob, &[("current", "wrong"), ("password", "new password"), ("confirm", "new password")]).await;
         assert_eq!(r.status(), 400);
         let r = c.post("/settings/password", &bob, &[("current", "bob's password"), ("password", "new password"), ("confirm", "new password")]).await;
         assert_eq!(location(&r), "/settings?ok=password#account");
+        let old = bob;
+        let bob = session(&r);
         assert_eq!(c.get("/", &bob).await.status(), 200);
+        assert_eq!(c.get("/", &old).await.status(), 303, "a copy of the old cookie stops working");
         assert_eq!(c.get("/", &other).await.status(), 303);
 
         // Ann cannot remove herself; removing Bob signs him out.

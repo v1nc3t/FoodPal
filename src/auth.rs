@@ -8,6 +8,7 @@ use blake2::{Blake2b256, Digest};
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -69,26 +70,70 @@ static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| hash_password("no account
 /// a burst of 15 sign-ins grew the server by 270 MB.
 static HASH_TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// Requests waiting for the hash turn. The sign-in limits count per name and per address, not in all, so without a cap
+/// a flood from many addresses would queue without end.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+const MAX_WAITING: usize = 16;
+
+/// Too many requests already wait for a hash.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FoodPal is busy. Try again in a moment.")
+    }
+}
+
+/// A place in a queue; dropping it gives the place back, also when its request is dropped while it waits.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A place in `queue`, unless `max` requests already wait there.
+fn join(queue: &AtomicUsize, max: usize) -> Option<Waiting<'_>> {
+    let before = queue.fetch_add(1, Ordering::Relaxed);
+    let place = Waiting(queue);
+    (before < max).then_some(place)
+}
+
+/// The turn to hash. The caller moves it into the blocking task, so a request dropped while its hash runs still
+/// holds the turn until the hash is done.
+async fn hash_turn() -> std::result::Result<tokio::sync::SemaphorePermit<'static>, Busy> {
+    let _place = join(&WAITING, MAX_WAITING).ok_or(Busy)?;
+    HASH_TURN.acquire().await.map_err(|_| Busy)
+}
+
 /// `hash_password` off the async threads (it takes tens of milliseconds of CPU).
 pub async fn hash_blocking(password: String) -> std::result::Result<String, String> {
-    let _turn = HASH_TURN.acquire().await.map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|e| e.to_string())?
+    let turn = hash_turn().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        hash_password(&password)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// `verify_password` off the async threads. No hash (no such account) is checked against a dummy and is always false.
-pub async fn verify_blocking(password: String, hash: Option<String>) -> bool {
-    let Ok(_turn) = HASH_TURN.acquire().await else { return false };
-    tokio::task::spawn_blocking(move || match hash {
-        Some(h) => verify_password(&password, &h),
-        None => {
-            verify_password(&password, &DUMMY_HASH);
-            false
+pub async fn verify_blocking(password: String, hash: Option<String>) -> std::result::Result<bool, Busy> {
+    let turn = hash_turn().await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        match hash {
+            Some(h) => verify_password(&password, &h),
+            None => {
+                verify_password(&password, &DUMMY_HASH);
+                false
+            }
         }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(false))
 }
 
 /// A username as stored: 1 to 32 ASCII letters, digits, dots, dashes or underscores, without surrounding spaces.
@@ -212,15 +257,18 @@ pub fn create_first_admin(c: &Connection, username: &str, hash: &str) -> Result<
     Ok((n == 1).then(|| c.last_insert_rowid()))
 }
 
-/// Sets a new password hash and ends the account's sessions, except the one with token `keep`.
-/// Returns false if there is no such account.
-pub fn set_password(c: &Connection, id: i64, hash: &str, keep: Option<&str>) -> Result<bool> {
+/// Sets a new password hash and ends all the account's sessions. With `was`, only if the stored hash is still that
+/// one, so a change checked against the old password cannot undo a reset made meanwhile.
+/// Returns false if nothing changed: no such account, or its hash is no longer `was`.
+pub fn set_password(c: &Connection, id: i64, hash: &str, was: Option<&str>) -> Result<bool> {
     let tx = c.unchecked_transaction()?;
-    let changed = tx.execute("UPDATE account SET password_hash = ?1 WHERE id = ?2", params![hash, id])? > 0;
-    tx.execute(
-        "DELETE FROM session WHERE account_id = ?1 AND token_hash IS NOT ?2",
-        params![id, keep.map(token_hash)],
-    )?;
+    let changed = tx.execute(
+        "UPDATE account SET password_hash = ?1 WHERE id = ?2 AND (?3 IS NULL OR password_hash = ?3)",
+        params![hash, id, was],
+    )? > 0;
+    if changed {
+        tx.execute("DELETE FROM session WHERE account_id = ?1", [id])?;
+    }
     tx.commit()?;
     Ok(changed)
 }
@@ -247,14 +295,17 @@ pub fn delete_account(c: &Connection, id: i64) -> Result<Removed> {
 
 // ---------- sessions ----------
 
-/// Starts a 30-day session for the account; the cookie carries `token`, the database only its hash.
-pub fn start_session(c: &Connection, account_id: i64, token: &str) -> Result<()> {
+/// Starts a 30-day session for the account if its password hash is still `hash`, the one the password was checked
+/// against: a reset that lands during the check wins. The cookie carries `token`, the database only its hash.
+/// Returns false if no session started.
+pub fn start_session(c: &Connection, account_id: i64, token: &str, hash: &str) -> Result<bool> {
     c.execute("DELETE FROM session WHERE expires <= unixepoch()", [])?; // expired ones would pile up otherwise
-    c.execute(
-        "INSERT INTO session (token_hash, account_id, expires) VALUES (?1, ?2, unixepoch() + ?3)",
-        params![token_hash(token), account_id, SESSION_SECS],
+    let n = c.execute(
+        "INSERT INTO session (token_hash, account_id, expires)
+         SELECT ?1, id, unixepoch() + ?3 FROM account WHERE id = ?2 AND password_hash = ?4",
+        params![token_hash(token), account_id, SESSION_SECS, hash],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 /// The account a session token belongs to, if the session exists and has not expired.
@@ -351,16 +402,22 @@ impl TrustedProxies {
         })
     }
 
-    /// The visitor's address: the connection's, or, when that is a trusted proxy, the last address in the
-    /// `X-Forwarded-For` it sent (the one the proxy itself saw). A missing or broken header keeps the proxy's address.
-    pub fn client_ip(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
-        if !self.contains(peer) {
-            return peer;
+    /// The visitor's address: the connection's, or, when that is a trusted proxy, the address that proxy saw, the
+    /// last entry of its `X-Forwarded-For`. An entry that is itself a trusted proxy (a tunnel in front of the proxy)
+    /// is skipped for the one before it, which that proxy added. `right_to_left` holds the entries, last first.
+    /// A missing or unreadable entry keeps the last address a trusted proxy vouched for.
+    pub fn client_ip<'a>(&self, peer: IpAddr, right_to_left: impl IntoIterator<Item = &'a [u8]>) -> IpAddr {
+        let mut ip = canonical(peer);
+        for entry in right_to_left {
+            if !self.contains(ip) {
+                break;
+            }
+            match std::str::from_utf8(entry).ok().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
+                Some(next) => ip = canonical(next),
+                None => break,
+            }
         }
-        forwarded_for
-            .and_then(|h| h.rsplit(',').next())
-            .and_then(|last| last.trim().parse::<IpAddr>().ok())
-            .map_or(peer, canonical)
+        ip
     }
 }
 
@@ -392,11 +449,18 @@ pub fn address_key(ip: IpAddr) -> (String, u32) {
 pub fn attempt_keys(username: &str, ip: IpAddr) -> [(String, u32); 3] {
     let name: String = username.trim().to_lowercase().chars().take(64).collect();
     let address = address_key(ip);
+    // The name comes last, after a fixed part, so no name can spell the key of another name or address.
     [
-        (format!("name:{name}@{}", address.0), TRIES_PER_NAME_AND_ADDRESS),
+        (format!("{}/name:{name}", address.0), TRIES_PER_NAME_AND_ADDRESS),
         (format!("name:{name}"), TRIES_PER_NAME),
         address,
     ]
+}
+
+/// The counter for wrong current passwords when a signed-in person changes theirs. It is not a sign-in counter, so
+/// strangers who use up the sign-in tries of a username cannot stop that person from changing their password.
+pub fn password_change_key(account_id: i64) -> (String, u32) {
+    (format!("password:{account_id}"), TRIES_PER_NAME_AND_ADDRESS)
 }
 
 pub struct Auth {
@@ -548,9 +612,13 @@ mod tests {
         assert_eq!(accounts(&c).unwrap().iter().map(|a| a.username.as_str()).collect::<Vec<_>>(), ["Ann", "bob"]);
 
         let (t1, t2, t3) = (new_token().unwrap(), new_token().unwrap(), new_token().unwrap());
-        start_session(&c, ann, &t1).unwrap();
-        start_session(&c, ann, &t2).unwrap();
-        start_session(&c, bob, &t3).unwrap();
+        assert!(start_session(&c, ann, &t1, "hash-a").unwrap());
+        assert!(start_session(&c, ann, &t2, "hash-a").unwrap());
+        assert!(start_session(&c, bob, &t3, "hash-b").unwrap());
+        let late = new_token().unwrap();
+        assert!(!start_session(&c, ann, &late, "hash-old").unwrap(), "the password changed during the check");
+        assert!(!start_session(&c, 999, &late, "hash-a").unwrap());
+        assert!(session_account(&c, &late).unwrap().is_none());
         assert_eq!(session_account(&c, &t1).unwrap().unwrap().id, ann);
         assert_eq!(session_account(&c, &t3).unwrap().unwrap().username, "bob");
         for bad in ["", "abc", &t1.to_uppercase(), &"0".repeat(64), &format!("{t1}0")] {
@@ -559,21 +627,21 @@ mod tests {
         let stored: String = c.query_row("SELECT group_concat(token_hash) FROM session", [], |r| r.get(0)).unwrap();
         assert!(!stored.contains(&t1), "the database never holds a token");
 
-        // A new password ends the other sessions of that account only.
-        assert!(set_password(&c, ann, "hash-a2", Some(&t1)).unwrap());
-        assert!(session_account(&c, &t1).unwrap().is_some());
+        // A new password ends every session of that account, and only of that account.
+        assert!(!set_password(&c, ann, "hash-x", Some("hash-old")).unwrap(), "reset meanwhile: no change");
+        assert!(session_account(&c, &t2).unwrap().is_some(), "and no one signed out");
+        end_session(&c, &t2).unwrap();
         assert!(session_account(&c, &t2).unwrap().is_none());
+        assert!(set_password(&c, ann, "hash-a2", Some("hash-a")).unwrap());
+        assert!(session_account(&c, &t1).unwrap().is_none());
         assert!(session_account(&c, &t3).unwrap().is_some());
         assert_eq!(password_hash(&c, ann).unwrap().as_deref(), Some("hash-a2"));
         assert!(!set_password(&c, 999, "x", None).unwrap());
 
-        end_session(&c, &t1).unwrap();
-        assert!(session_account(&c, &t1).unwrap().is_none());
-
         // Expired sessions are refused and swept away by the next sign-in.
         c.execute("UPDATE session SET expires = unixepoch() - 1", []).unwrap();
         assert!(session_account(&c, &t3).unwrap().is_none());
-        start_session(&c, bob, &t2).unwrap();
+        assert!(start_session(&c, bob, &t2, "hash-b").unwrap());
         assert_eq!(c.query_row("SELECT COUNT(*) FROM session", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
 
         // The last admin stays; removing someone ends their sessions.
@@ -632,15 +700,30 @@ mod tests {
         let b: IpAddr = "2001:db8:1:2:ffff::9".parse::<Ipv6Addr>().unwrap().into();
         assert_eq!(address_key(a).0, address_key(b).0);
         assert_eq!(attempt_keys("x", a)[0].0, attempt_keys("x", b)[0].0);
+        // No name spells another person's key, from another address.
+        let ann = attempt_keys("ann", home);
+        let elsewhere = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+        for crafted in [format!("ann@{}", ann[2].0), format!("{}/name:ann", ann[2].0), ann[2].0.clone(), "name:ann".into()] {
+            for (key, _) in attempt_keys(&crafted, elsewhere) {
+                assert!(ann.iter().all(|(k, _)| *k != key), "{crafted} gives {key}");
+            }
+        }
+        assert!(ann.iter().all(|(k, _)| *k != password_change_key(1).0), "password changes have their own counter");
         assert_eq!(address_key("::ffff:10.0.0.1".parse::<IpAddr>().unwrap()).0, "ip:10.0.0.1");
         assert_eq!(minutes(Duration::from_secs(61)), "2 minutes");
         assert_eq!(minutes(Duration::from_secs(3)), "1 minute");
+    }
+
+    /// Header entries, last first, as the server reads them.
+    fn entries(h: Option<&str>) -> Vec<&[u8]> {
+        h.map_or(vec![], |h| h.as_bytes().rsplit(|&b| b == b',').collect())
     }
 
     #[test]
     fn the_visitor_address_comes_from_trusted_proxies_only() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         let proxies = TrustedProxies::parse("172.16.0.0/12, 10.0.0.1 fd00::/8").unwrap();
+        let proxies = TrustedProxiesForTest(&proxies);
         // From a trusted proxy: the last address in X-Forwarded-For, the one the proxy saw.
         assert_eq!(proxies.client_ip(ip("172.20.0.5"), Some("6.6.6.6, 203.0.113.7")), ip("203.0.113.7"));
         assert_eq!(proxies.client_ip(ip("10.0.0.1"), Some(" 2001:db8::1 ")), ip("2001:db8::1"));
@@ -652,13 +735,52 @@ mod tests {
         // Anyone else cannot choose their address.
         assert_eq!(proxies.client_ip(ip("172.32.0.1"), Some("203.0.113.7")), ip("172.32.0.1"));
         assert_eq!(proxies.client_ip(ip("10.0.0.2"), Some("203.0.113.7")), ip("10.0.0.2"));
-        assert_eq!(TrustedProxies::default().client_ip(ip("172.20.0.5"), Some("203.0.113.7")), ip("172.20.0.5"));
+        assert_eq!(TrustedProxies::default().client_ip(ip("172.20.0.5"), entries(Some("203.0.113.7"))), ip("172.20.0.5"));
         // /0 trusts everyone.
-        assert_eq!(TrustedProxies::parse("0.0.0.0/0").unwrap().client_ip(ip("8.8.8.8"), Some("1.1.1.1")), ip("1.1.1.1"));
+        assert_eq!(TrustedProxies::parse("0.0.0.0/0").unwrap().client_ip(ip("8.8.8.8"), entries(Some("1.1.1.1"))), ip("1.1.1.1"));
         assert!(TrustedProxies::parse("").unwrap().is_empty());
         for bad in ["172.16.0.0/33", "fd00::/129", "proxy", "10.0.0.1/", "10.0.0.1/x"] {
             assert!(TrustedProxies::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_hash_queue_refuses_past_its_size_and_gives_places_back() {
+        let queue = AtomicUsize::new(0);
+        let places: Vec<_> = (0..3).map(|_| join(&queue, 3)).collect();
+        assert!(places.iter().all(Option::is_some));
+        assert!(join(&queue, 3).is_none(), "full");
+        assert_eq!(queue.load(Ordering::Relaxed), 3, "a refused request keeps no place");
+        drop(places);
+        assert_eq!(queue.load(Ordering::Relaxed), 0);
+        assert!(join(&queue, 3).is_some());
+    }
+
+    /// `client_ip` with the header as one string, as the tests write it.
+    struct TrustedProxiesForTest<'a>(&'a TrustedProxies);
+
+    impl TrustedProxiesForTest<'_> {
+        fn client_ip(&self, peer: IpAddr, h: Option<&str>) -> IpAddr {
+            self.0.client_ip(peer, entries(h))
+        }
+    }
+
+    #[test]
+    fn a_chain_of_trusted_proxies_is_followed_to_the_visitor() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let proxies = TrustedProxies::parse("172.16.0.0/12").unwrap();
+        let p = TrustedProxiesForTest(&proxies);
+        // Cloudflare adds the visitor, the tunnel container reaches the proxy, the proxy adds the tunnel's address.
+        assert_eq!(p.client_ip(ip("172.18.0.3"), Some("203.0.113.7, 172.18.0.2")), ip("203.0.113.7"));
+        // What the visitor wrote in front of that is never reached.
+        assert_eq!(p.client_ip(ip("172.18.0.3"), Some("172.20.0.9, 203.0.113.7, 172.18.0.2")), ip("203.0.113.7"));
+        assert_eq!(p.client_ip(ip("172.18.0.3"), Some("\u{fffd}x, 203.0.113.7")), ip("203.0.113.7"));
+        let odd = [b"\xff\xfe".as_slice(), b" 203.0.113.7"];
+        assert_eq!(proxies.client_ip(ip("172.18.0.3"), odd.iter().rev().copied()), ip("203.0.113.7"), "bytes that are not text");
+        // Only proxies all the way: the last one named.
+        assert_eq!(p.client_ip(ip("172.18.0.3"), Some("172.18.0.2")), ip("172.18.0.2"));
+        // An unreadable entry stops at the last address a proxy vouched for.
+        assert_eq!(p.client_ip(ip("172.18.0.3"), Some("203.0.113.7, junk, 172.18.0.2")), ip("172.18.0.2"));
     }
 
     fn rand_name() -> String {

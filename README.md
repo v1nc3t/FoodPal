@@ -62,7 +62,7 @@ FOODPAL_PORT=8090
 | Stop            | `docker compose down`                            |
 
 The tag `1` in `docker-compose.yml` follows every 1.x release. To update only when you choose, put an exact version
-there instead, such as `ghcr.io/v1nc3t/foodpal:1.1.0` (see [Releases](https://github.com/v1nc3t/FoodPal/releases)).
+there instead, such as `ghcr.io/v1nc3t/foodpal:1.2.0` (see [Releases](https://github.com/v1nc3t/FoodPal/releases)).
 
 **Without Compose:**
 
@@ -79,8 +79,8 @@ docker run -d --name foodpal --restart unless-stopped -p 8080:8080 -v "$PWD/data
 [Releases](https://github.com/v1nc3t/FoodPal/releases), then:
 
 ```sh
-tar xzf foodpal-v1.1.0-x86_64-linux.tar.gz
-./foodpal-v1.1.0-x86_64-linux/foodpal
+tar xzf foodpal-v1.2.0-x86_64-linux.tar.gz
+./foodpal-v1.2.0-x86_64-linux/foodpal
 ```
 
 **From source:** install Rust with [rustup](https://rustup.rs/) and a C compiler (`build-essential` on Debian and Ubuntu), then:
@@ -169,7 +169,7 @@ All optional. Set them as environment variables or in a `.env` file (see [`.env.
 | `FOODPAL_PORT`     | `8080`                              | Docker only: the port on your machine                              |
 | `FOODPAL_ADDR`     | `0.0.0.0:8080`                      | Without Docker: the address and port to listen on                  |
 | `FOODPAL_DB`       | `~/.local/share/foodpal/foodpal.db` | Without Docker: the database file                                  |
-| `FOODPAL_TRUSTED_PROXIES` | none                         | Behind a reverse proxy: its address or network, for example `172.16.0.0/12`. See below. |
+| `FOODPAL_TRUSTED_PROXIES` | none                         | Behind a reverse proxy: its address, for example `172.18.0.5`. See below. |
 
 ### Sharing it with someone outside your home
 
@@ -181,9 +181,15 @@ All optional. Set them as environment variables or in a `.env` file (see [`.env.
 - Sign-in attempts are limited per 15 minutes: 5 per username from one address, 50 per username in all, and 20 per
   address. People who are already signed in are not affected.
 - Behind a proxy every visitor has the proxy's address, so those 20 are shared, unless you set
-  `FOODPAL_TRUSTED_PROXIES` to the proxy's address or network. Then FoodPal takes the visitor's address from the last
-  entry of the proxy's `X-Forwarded-For` header (nginx, Caddy and Traefik send it). It believes that header only from
-  those addresses, so set it only to your proxy: everyone else who can reach FoodPal could otherwise choose their address.
+  `FOODPAL_TRUSTED_PROXIES` to the proxy's address or network. Then FoodPal takes the visitor's address from the
+  proxy's `X-Forwarded-For` header: its last entry, or, when that is one of your proxies too (a Cloudflare Tunnel in
+  front of the proxy, say), the entry before it. Caddy, Traefik and Nginx Proxy Manager send the header; plain nginx
+  needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, or it passes on whatever the visitor wrote.
+  FoodPal believes the header only from those addresses, so set it only to your proxies: everyone else who can reach
+  FoodPal could otherwise choose their address.
+  With Docker, a whole range such as `172.16.0.0/12` also holds Docker's own gateway, and visits to a published port can
+  arrive from it. Use a range only when FoodPal publishes no port and only the proxy reaches it on a Docker network;
+  otherwise give the proxy's exact address.
 - Every account can change and delete every recipe. Keep backups.
 - `FOODPAL_PASSWORD` from older versions is no longer used. Remove it and create accounts instead.
 

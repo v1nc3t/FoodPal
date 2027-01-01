@@ -108,8 +108,12 @@ pub fn client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("FoodPal/0.1 (self-hosted recipe app)")
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none()) // the product API answers directly; go nowhere else
         .build()
 }
+
+/// A product reply is a few kilobytes; a bigger one is not read to the end.
+const REPLY_MAX: usize = 1 << 20;
 
 // ---------- bundled food list (Ciqual) ----------
 
@@ -247,7 +251,15 @@ pub async fn barcode(client: &reqwest::Client, code: &str) -> reqwest::Result<Op
     if r.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    Ok(parse_product(&r.error_for_status()?.json().await?))
+    let mut r = r.error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() > REPLY_MAX {
+            return Ok(None);
+        }
+    }
+    Ok(serde_json::from_slice(&body).ok().and_then(|v| parse_product(&v)))
 }
 
 /// OFF sends nutriment values as numbers or as strings.

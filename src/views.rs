@@ -7,6 +7,7 @@ use crate::shopping;
 use crate::prefs::{self, Appearance};
 use maud::{DOCTYPE, Html, html};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub const CSS: &str = include_str!("assets/style.css");
 pub const JS: &str = include_str!("assets/app.js");
@@ -1266,7 +1267,12 @@ pub fn url_host(url: &str) -> Option<String> {
     };
     let host = host.trim_end_matches('.');
     let valid = !host.is_empty() && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | ':'));
-    valid.then(|| host.to_lowercase())
+    if !valid {
+        return None;
+    }
+    // A non-ASCII name is shown as the browser resolves it ("xn--..."), so "аpple.com" with a Cyrillic "а" cannot pass
+    // as apple.com.
+    if host.is_ascii() { Some(host.to_lowercase()) } else { idna::domain_to_ascii(host).ok() }
 }
 
 /// A step's text cut into plain text and ingredient links.
@@ -1282,13 +1288,20 @@ enum Piece<'a> {
 // shortcut: two rows with the same ingredient link to the first row.
 fn step_pieces<'a>(body: &'a str, items: &'a [Item]) -> Vec<Piece<'a>> {
     let mut out = Vec::new();
+    // Each name is lowercased once, not once per {token}: a long step with many tokens stays cheap. The first row wins.
+    let mut by_name = HashMap::new();
+    if body.contains('{') {
+        for i in items.iter().rev() {
+            by_name.insert(i.ingredient.name.to_lowercase(), i);
+        }
+    }
     let mut rest = body;
     while let Some(open) = rest.find('{') {
         let Some(len) = rest[open + 1..].find('}') else { break };
         let name = &rest[open + 1..open + 1 + len];
         let key = name.trim().to_lowercase();
         out.push(Piece::Text(&rest[..open]));
-        out.push(match items.iter().find(|i| i.ingredient.name.to_lowercase() == key) {
+        out.push(match by_name.get(&key) {
             Some(item) => Piece::Link(item),
             None => Piece::Text(name),
         });
@@ -2349,6 +2362,8 @@ mod tests {
         assert_eq!(h("HTTPS://example.org:8443/x").as_deref(), Some("example.org"));
         assert_eq!(h("https://user:pw@example.org/x").as_deref(), Some("example.org"));
         assert_eq!(h("https://[::1]:8080/x").as_deref(), Some("::1"));
+        assert_eq!(h("https://bücher.example/x").as_deref(), Some("xn--bcher-kva.example"), "shown as the browser goes");
+        assert_eq!(h("https://\u{430}pple.com/").as_deref(), Some("xn--pple-43d.com"), "a Cyrillic a is not apple.com");
         for bad in [
             "javascript:alert(1)",
             "data:text/html,hi",

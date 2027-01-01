@@ -132,6 +132,12 @@ pub struct RecipeInput {
 }
 
 pub fn open(path: &Path) -> Result<Connection> {
+    #[cfg(unix)]
+    {
+        // A new database file is private from its first byte; keep_private below fixes older ones.
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+    }
     let c = Connection::open(path)?;
     keep_private(path);
     init(&c)?;
@@ -764,6 +770,9 @@ pub fn snapshot(c: &Connection) -> std::io::Result<Snapshot> {
     builder.create(&dir)?;
     let snap = Snapshot { path: dir.join("foodpal-backup.db"), dir };
     vacuum_into(c, &snap.path)?;
+    // Restoring a backup must not bring back sessions that were ended after it was made.
+    let copy = Connection::open(&snap.path).map_err(std::io::Error::other)?;
+    copy.execute("DELETE FROM session", []).map_err(std::io::Error::other)?;
     Ok(snap)
 }
 
@@ -1716,6 +1725,8 @@ mod tests {
         let id = save_recipe(&c, None, &cake(flour_id)).unwrap();
         set_photo(&c, id, "image/png", b"png").unwrap();
         add_custom_shopping_item(&c, "Salt").unwrap();
+        c.execute("INSERT INTO account (username, password_hash, admin) VALUES ('ann', 'h', 1)", []).unwrap();
+        c.execute("INSERT INTO session (token_hash, account_id, expires) VALUES ('t', 1, unixepoch() + 60)", []).unwrap();
 
         let snap = snapshot(&c).unwrap();
         let (dir, path) = (snap.dir.clone(), snap.path.clone());
@@ -1728,6 +1739,8 @@ mod tests {
             assert_eq!(photo(&copy, id).unwrap().unwrap().1, b"png");
             assert_eq!(recipe(&copy, id).unwrap().unwrap().steps, ["Mix", "Bake"], "the steps are in the backup");
             assert_eq!(shopping_items(&copy).unwrap().len(), 1);
+            let count = |t: &str| copy.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!((count("account"), count("session")), (1, 0), "accounts yes, sessions no");
             let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
             assert_eq!(check, "ok");
         }
