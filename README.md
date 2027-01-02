@@ -62,7 +62,7 @@ FOODPAL_PORT=8090
 | Stop            | `docker compose down`                            |
 
 The tag `1` in `docker-compose.yml` follows every 1.x release. To update only when you choose, put an exact version
-there instead, such as `ghcr.io/v1nc3t/foodpal:1.2.0` (see [Releases](https://github.com/v1nc3t/FoodPal/releases)).
+there instead, such as `ghcr.io/v1nc3t/foodpal:1.2.1` (see [Releases](https://github.com/v1nc3t/FoodPal/releases)).
 
 **Without Compose:**
 
@@ -79,8 +79,8 @@ docker run -d --name foodpal --restart unless-stopped -p 8080:8080 -v "$PWD/data
 [Releases](https://github.com/v1nc3t/FoodPal/releases), then:
 
 ```sh
-tar xzf foodpal-v1.2.0-x86_64-linux.tar.gz
-./foodpal-v1.2.0-x86_64-linux/foodpal
+tar xzf foodpal-v1.2.1-x86_64-linux.tar.gz
+./foodpal-v1.2.1-x86_64-linux/foodpal
 ```
 
 **From source:** install Rust with [rustup](https://rustup.rs/) and a C compiler (`build-essential` on Debian and Ubuntu), then:
@@ -114,8 +114,7 @@ shared network.
 password under Settings, then Account. Switch on "Admin" only for people who may also add and remove others and
 download backups.
 
-**Forgot a password?** The sign-in page has a "Forgot password?" button that explains these steps. An admin can set
-a new one under Settings, then People. If you are the only admin and forgot
+**Forgot a password?** An admin can set a new one under Settings, then People. If you are the only admin and forgot
 yours, run this on the server. It prints a new password and signs that account out everywhere:
 
 ```sh
